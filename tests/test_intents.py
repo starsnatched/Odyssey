@@ -5,11 +5,15 @@ from __future__ import annotations
 import math
 import time
 
+import pytest
+
 from odyssey.intents import AimEstimator, ComboStep, IntentBus
 
 
 def test_move_expires_after_its_duration():
-    bus = IntentBus(default_ttl=1.0)
+    # sustain=False so this tests literal duration handling; the sustained
+    # behaviour has its own tests below.
+    bus = IntentBus(default_ttl=1.0, sustain=False)
     bus.set_move(0.5, 0.5, duration_ms=40)
     assert bus.snapshot().move is not None
     time.sleep(0.08)
@@ -53,7 +57,7 @@ def test_polar_headings_map_to_expected_axes():
 
 
 def test_holds_expire_independently():
-    bus = IntentBus()
+    bus = IntentBus(sustain=False)
     bus.hold_button("A", duration_ms=40)
     bus.hold_button("B", duration_ms=5000)
     time.sleep(0.08)
@@ -110,6 +114,89 @@ def test_expired_scheduled_actions_are_collected():
     assert len(bus.snapshot().scheduled) == 1
     time.sleep(0.06)
     assert bus.snapshot().scheduled == ()
+
+
+def _feed_gaps(bus: IntentBus, gaps: list[float]) -> None:
+    """Pretend the model has been issuing commands at these intervals."""
+    bus._gaps.extend(gaps)
+
+
+def test_sustain_holds_movement_until_the_next_command_is_due():
+    """The core anti-stutter rule. The model asks for 1000 ms of movement but
+    its next command is ~2.5 s away, so honouring 1000 ms literally leaves the
+    pad neutral for 1.5 s — felt as the character stopping dead."""
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain_margin=1.3)
+    _feed_gaps(bus, [0.7, 0.8, 2.5])
+
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=1000)
+    lifetime = bus.snapshot().move.expires_at - before
+
+    # 2.5 s worst gap * 1.3 = 3.25 s, comfortably past the requested 1.0 s.
+    assert lifetime == pytest.approx(3.25, abs=0.05)
+
+
+def test_sustain_never_shortens_a_longer_request():
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain_margin=1.3)
+    _feed_gaps(bus, [0.5])
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=3800)
+    assert bus.snapshot().move.expires_at - before == pytest.approx(3.8, abs=0.05)
+
+
+def test_sustain_is_capped_for_safety():
+    """The ceiling bounds how long a stale input outlives a quiet brain."""
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain_margin=1.3)
+    _feed_gaps(bus, [12.0])  # one pathological stall
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=1000)
+    assert bus.snapshot().move.expires_at - before == pytest.approx(4.0, abs=0.05)
+
+
+def test_sustain_does_not_stretch_scheduled_taps():
+    """A 60 ms tap must stay 60 ms. Sustaining discrete presses would break
+    every timing-sensitive input in the game."""
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0)
+    _feed_gaps(bus, [2.5])
+    bus.tap(button="A", hold_ms=60)
+    scheduled = bus.snapshot().scheduled[0]
+    assert scheduled.end_at - scheduled.start_at == pytest.approx(0.06, abs=0.01)
+
+
+def test_sustain_does_not_stretch_combo_steps():
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0)
+    _feed_gaps(bus, [2.5])
+    total = bus.combo([ComboStep(button="A", hold_ms=80),
+                       ComboStep(button="B", hold_ms=80)], label="t")
+    assert total == pytest.approx(0.16, abs=0.02)
+
+
+def test_sustain_applies_to_triggers_and_holds():
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain_margin=1.3)
+    _feed_gaps(bus, [2.0])
+    before = time.perf_counter()
+    bus.set_trigger("RT", 1.0, duration_ms=200)
+    bus.hold_button("A", duration_ms=200)
+    snap = bus.snapshot()
+    assert snap.right_trigger.expires_at - before > 2.0
+    assert snap.holds[0].expires_at - before > 2.0
+
+
+def test_sustain_can_be_disabled():
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain=False)
+    _feed_gaps(bus, [2.5])
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=1000)
+    assert bus.snapshot().move.expires_at - before == pytest.approx(1.0, abs=0.05)
+
+
+def test_gap_tracking_ignores_absurd_intervals():
+    """A reconnect or wedged turn is not the cadence to size inputs against."""
+    bus = IntentBus()
+    bus.set_move(0, 0, duration_ms=100)
+    bus._last_command_at = time.perf_counter() - 60.0  # simulate a long stall
+    bus.set_move(0, 0, duration_ms=100)
+    assert all(g < 15.0 for g in bus._gaps)
 
 
 def test_aim_estimator_tracks_target_against_camera_motion():

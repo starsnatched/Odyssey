@@ -55,16 +55,60 @@ class ControlStats:
     max_jitter_ms: float = 0.0
     mode: str = "agent"
     state: GamepadState | None = None
+    # Ticks spent holding nothing while the agent was supposedly driving.
+    # This is the choppiness metric: if the model's commands don't cover the
+    # gaps between them, the pad falls neutral and the character stutters.
+    agent_ticks: int = 0
+    idle_ticks: int = 0
+    idle_by_choice_ticks: int = 0
+    longest_idle_ms: float = 0.0
+    # Largest single-tick change on any analog axis, over the whole session.
+    # The smoothing filter bounds this by stick_slew_rate * tick period; if it
+    # ever exceeds that, something is bypassing the filter and the output will
+    # be visibly jumpy.
+    max_axis_step: float = 0.0
+
+    @property
+    def idle_fraction(self) -> float:
+        """Share of driving time spent neutral *without* having chosen to be."""
+        return self.idle_ticks / self.agent_ticks if self.agent_ticks else 0.0
 
 
-def _approach(current: float, target: float, max_delta: float) -> float:
-    """Move `current` toward `target` by at most `max_delta`."""
-    delta = target - current
-    if delta > max_delta:
-        return current + max_delta
-    if delta < -max_delta:
-        return current - max_delta
-    return target
+def _smooth_damp(
+    current: float, target: float, velocity: float,
+    smooth_time: float, max_speed: float, dt: float,
+) -> tuple[float, float]:
+    """Critically-damped approach to `target`. Returns (position, velocity).
+
+    A linear ramp gets from A to B but starts and stops abruptly — velocity
+    jumps from 0 to full and back, which on a thumbstick reads as a twitch at
+    each end of every movement. This is the standard second-order critically
+    damped filter: it carries velocity across ticks, so the stick eases in and
+    out, and being critically damped it never overshoots the target.
+
+    `max_speed` still caps how fast the axis can travel, so a large commanded
+    change can't produce a single-tick jump.
+    """
+    smooth_time = max(1e-4, smooth_time)
+    omega = 2.0 / smooth_time
+    x = omega * dt
+    # Padé-style approximation of exp(-x); cheap and stable at any dt.
+    exp_factor = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x)
+
+    change = current - target
+    max_change = max_speed * smooth_time
+    change = max(-max_change, min(change, max_change))
+    adjusted_target = current - change
+
+    temp = (velocity + omega * change) * dt
+    velocity = (velocity - omega * temp) * exp_factor
+    result = adjusted_target + (change + temp) * exp_factor
+
+    # Clamp the tail so we settle exactly rather than creeping past.
+    if (target - current > 0.0) == (result > target):
+        result = target
+        velocity = (result - target) / dt if dt > 0 else 0.0
+    return result, velocity
 
 
 def _clamp(value: float, limit: float) -> float:
@@ -85,9 +129,18 @@ class ControlLoop(threading.Thread):
         self._current = GamepadState()
         self._aim = AimEstimator(rate=cfg.aim_rate)
         self._last_aim_obj: object | None = None
+        self._idle_since: float = 0.0
+        # Per-axis velocity, carried across ticks so motion stays continuous.
+        self._velocity: dict[str, float] = {
+            "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "lt": 0.0, "rt": 0.0,
+        }
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _reset_velocity(self) -> None:
+        for axis in self._velocity:
+            self._velocity[axis] = 0.0
 
     # -- rendering ---------------------------------------------------------
 
@@ -148,21 +201,33 @@ class ControlLoop(threading.Thread):
                             buttons=frozenset(buttons)).clamped()
 
     def _slew(self, target: GamepadState, dt: float) -> GamepadState:
-        """Ramp sticks toward the target instead of snapping.
+        """Ease every analog axis toward the target instead of snapping.
 
-        Snapped sticks read as obviously synthetic and can defeat games' input
-        smoothing. Buttons and triggers are left alone — those genuinely are
-        instantaneous.
+        Analog axes carry velocity between ticks (see `_smooth_damp`), so the
+        transition between two commanded states is a continuous curve rather
+        than a step or a one-tick burst. Triggers are smoothed too, on a
+        shorter time constant — an instant 0-to-1 throttle is just as
+        artificial as an instant stick deflection.
+
+        Buttons are deliberately excluded: they are genuinely binary, and
+        "half pressed" is not a thing a gamepad can express.
         """
-        step = self.cfg.stick_slew_rate * dt
         cur = self._current
-        return GamepadState(
-            lx=_approach(cur.lx, target.lx, step),
-            ly=_approach(cur.ly, target.ly, step),
-            rx=_approach(cur.rx, target.rx, step),
-            ry=_approach(cur.ry, target.ry, step),
-            lt=target.lt, rt=target.rt, buttons=target.buttons,
-        )
+        vel = self._velocity
+        stick_t = self.cfg.stick_smooth_time
+        trig_t = self.cfg.trigger_smooth_time
+        max_speed = self.cfg.stick_slew_rate
+
+        lx, vel["lx"] = _smooth_damp(cur.lx, target.lx, vel["lx"], stick_t, max_speed, dt)
+        ly, vel["ly"] = _smooth_damp(cur.ly, target.ly, vel["ly"], stick_t, max_speed, dt)
+        rx, vel["rx"] = _smooth_damp(cur.rx, target.rx, vel["rx"], stick_t, max_speed, dt)
+        ry, vel["ry"] = _smooth_damp(cur.ry, target.ry, vel["ry"], stick_t, max_speed, dt)
+        lt, vel["lt"] = _smooth_damp(cur.lt, target.lt, vel["lt"], trig_t, max_speed, dt)
+        rt, vel["rt"] = _smooth_damp(cur.rt, target.rt, vel["rt"], trig_t, max_speed, dt)
+
+        return GamepadState(lx=lx, ly=ly, rx=rx, ry=ry,
+                            lt=max(0.0, lt), rt=max(0.0, rt),
+                            buttons=target.buttons)
 
     # -- loop --------------------------------------------------------------
 
@@ -180,17 +245,59 @@ class ControlLoop(threading.Thread):
                 if mode == "stopped":
                     target = GamepadState()
                     self._current = target
+                    self._reset_velocity()
                     self.pad.apply(target)
                 elif mode == "human":
-                    # Pass the human's input straight through, unsmoothed.
+                    # Pass the human's input straight through, unsmoothed —
+                    # filtering a person's own thumbs would feel like lag.
                     target = self.supervisor.human_state()
                     self._current = target
+                    # Drop stored velocity so handing control back to the agent
+                    # doesn't fling the sticks with momentum from before.
+                    self._reset_velocity()
                     self.pad.apply(target)
                 else:
                     snap = self.bus.snapshot()
                     desired = self.render(snap, dt)
+                    previous = self._current
                     self._current = self._slew(desired, dt)
                     self.pad.apply(self._current)
+                    self.stats.max_axis_step = max(
+                        self.stats.max_axis_step,
+                        abs(self._current.lx - previous.lx),
+                        abs(self._current.ly - previous.ly),
+                        abs(self._current.rx - previous.rx),
+                        abs(self._current.ry - previous.ry),
+                        abs(self._current.lt - previous.lt),
+                        abs(self._current.rt - previous.rt),
+                    )
+
+                    self.stats.agent_ticks += 1
+                    # "Starved" means nothing is commanded at all — not merely
+                    # that the rendered pad happens to be neutral. A converged
+                    # aim legitimately holds the stick at zero, and that is the
+                    # controller doing its job, not a gap in the commands.
+                    commanded = (
+                        snap.move is not None
+                        or snap.aim is not None
+                        or snap.left_trigger is not None
+                        or snap.right_trigger is not None
+                        or bool(snap.holds)
+                        or bool(snap.scheduled)
+                    )
+                    if snap.idling:
+                        # Holding still on purpose is not starvation.
+                        self.stats.idle_by_choice_ticks += 1
+                        self._idle_since = 0.0
+                    elif not commanded:
+                        self.stats.idle_ticks += 1
+                        self._idle_since = self._idle_since or now
+                    elif self._idle_since:
+                        self.stats.longest_idle_ms = max(
+                            self.stats.longest_idle_ms,
+                            (now - self._idle_since) * 1000,
+                        )
+                        self._idle_since = 0.0
 
                 self.stats.ticks += 1
                 self.stats.mode = mode

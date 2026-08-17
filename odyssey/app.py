@@ -34,7 +34,12 @@ class Odyssey:
         self.started_at = time.perf_counter()
 
         self.latest = LatestFrame()
-        self.bus = IntentBus(default_ttl=cfg.control.default_intent_ttl_s)
+        self.bus = IntentBus(
+            default_ttl=cfg.control.default_intent_ttl_s,
+            max_ttl=cfg.control.max_intent_ttl_s,
+            sustain_margin=cfg.control.sustain_margin,
+            sustain=cfg.control.sustain_intents,
+        )
         self.pad = create_pad(dry_run=cfg.dry_run)
         self.supervisor = Supervisor(cfg.safety, self.bus)
         self.control = ControlLoop(cfg.control, self.bus, self.pad, self.supervisor)

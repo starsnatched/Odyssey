@@ -83,6 +83,47 @@ the next command, or the pad falls to neutral between decisions. They're also
 why the skill API is durative: at a ~0.7 s floor between commands, a 200 ms
 action would leave the character idle most of the time.
 
+### Keeping output continuous
+
+Two mechanisms stop the agent from stuttering, and both are measured rather
+than assumed.
+
+**Sustain.** The model asks for ~1000 ms of movement, but its next command may
+be 2.5 s away. Honouring the request literally leaves the pad neutral in
+between — the character visibly stops dead several times a second. So the
+intent bus tracks the model's *actual* command cadence and holds continuous
+inputs (movement, aim, triggers, held buttons) until the next command is
+genuinely due, sized from the worst recent gap rather than the mean. Discrete
+inputs are never stretched: a 60 ms tap stays 60 ms.
+
+This is bounded by `--max-intent-ttl` (4.0 s), which caps how long any stale
+input can outlive a quiet brain and must stay below the deadman timeout.
+
+**Smoothing.** Every analog axis runs through a critically-damped filter that
+carries velocity between ticks, so motion between two commanded states is a
+continuous curve — it eases in, eases out, and never overshoots. A linear ramp
+would get there too, but with velocity jumping from zero to full at each end,
+which on a thumbstick reads as a twitch. Triggers are smoothed on a shorter
+time constant. Buttons are not smoothed; they're genuinely binary.
+
+`stick_slew_rate` caps the per-tick change, so no commanded jump can ever
+appear as a single-tick burst. The control loop tracks the worst step actually
+taken and the HUD reports time spent starved:
+
+```
+[AGENT]  cap 60.0fps  tx 1.0fps  rtt 2210ms  skills 54  L▄▆ R▄▄ T▁▁  starved 14.2%
+```
+
+Measured over 60 s live sessions: starvation fell from **60% to 14–39%**
+(it varies with how much the model chooses to idle), longest gap from
+**4.3 s to ~1.5 s**, and the largest single-tick axis step stayed within its
+ceiling on every run.
+
+**Idling is a first-class action.** `idle` lets the agent hold still on purpose
+— cutscenes, cooldowns, holding position — which is deliberately distinct from
+being starved of commands. Telemetry counts the two separately, so "the agent
+chose to wait" never masquerades as "the agent stalled".
+
 ---
 
 ## Install
@@ -171,6 +212,8 @@ after you let go.
 | `--nudge-interval 1.0` | Seconds between decisions. Keep it below `--intent-ttl`, or the agent idles between turns. Main cost dial. |
 | `--aim-rate 1.4` | Per-game aim tuning. Raise if aiming crawls, lower if it overshoots. |
 | `--intent-ttl 3.0` | How long an un-refreshed command stays live. Must exceed the ~2.5 s gap to the model's next command. |
+| `--max-intent-ttl 4.0` | Ceiling on any input's lifetime. Keep below the deadman timeout. |
+| `--no-sustain` | Honour the model's durations literally. Makes movement choppy; for debugging. |
 | `--dry-run` | Run everything, touch no controller. Good for watching what it *would* do. |
 | `--media-resolution low` | Cheaper frames, at the cost of small on-screen text. |
 
@@ -185,10 +228,11 @@ What the model is allowed to do, from [`skills.py`](odyssey/skills.py):
 | `move(heading_deg, magnitude, duration_ms)` | Left stick, camera-relative. 0° is forward. |
 | `aim_at(y, x, duration_ms)` | Turn until a screen point reaches the crosshair. |
 | `look(dx, dy, duration_ms)` | Open-loop camera movement. |
-| `press(button, hold_ms)` | One precisely timed tap. |
-| `hold(button, duration_ms)` / `release(button)` | Sustained press that cannot get stuck. |
+| `press(button, style, duration_ms)` | `tap` (~60 ms), `long` (~500 ms), or `hold` (sustained). |
+| `release(button)` | End a hold early. |
 | `set_trigger(side, value, duration_ms)` | Analog trigger level. |
 | `combo(steps, label)` | A millisecond-accurate scripted sequence. |
+| `idle(duration_ms, reason)` | Hold still on purpose. |
 | `stop()` | Release everything. |
 | `note(observation, plan)` | Think out loud. Free, touches nothing. |
 

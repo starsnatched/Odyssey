@@ -33,11 +33,13 @@ def test_control_loop_outpaces_a_120hz_game():
     assert Config().control.tick_hz >= 120
 
 
-def test_deadman_is_slower_than_intent_expiry():
+def test_deadman_is_slower_than_the_longest_possible_intent():
     """Intents should decay on their own well before the deadman fires;
-    otherwise the blunt instrument does the routine work."""
+    otherwise the blunt instrument does the routine work. The bound that
+    matters is the sustain ceiling, not the default."""
     cfg = Config()
-    assert cfg.safety.deadman_timeout_s > cfg.control.default_intent_ttl_s
+    assert cfg.safety.deadman_timeout_s > cfg.control.max_intent_ttl_s
+    assert cfg.control.max_intent_ttl_s >= cfg.control.default_intent_ttl_s
 
 
 def test_cli_defaults_match_the_dataclass_defaults():

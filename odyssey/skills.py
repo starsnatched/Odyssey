@@ -29,6 +29,14 @@ _BUTTON_DESC = (
     "Controller button. One of: " + ", ".join(BUTTON_NAMES) + "."
 )
 
+# Default duration in milliseconds for each press style. "hold" is a sustained
+# press through the intent bus; the other two are exact scheduled windows.
+PRESS_STYLES: dict[str, float] = {
+    "tap": 60.0,
+    "long": 500.0,
+    "hold": 1200.0,
+}
+
 # Plain JSON-schema dicts. The google-genai SDK accepts these directly inside a
 # tool declaration, which keeps this module free of SDK type imports.
 SKILL_DECLARATIONS: list[dict] = [
@@ -106,37 +114,45 @@ SKILL_DECLARATIONS: list[dict] = [
     {
         "name": "press",
         "description": (
-            "Tap a button once. The press is timed precisely by the local "
-            "controller. Use for discrete actions: jump, interact, confirm."
+            "Press a button, choosing how long it stays down. The timing is "
+            "executed precisely by the local controller, far more accurately "
+            "than you could manage by issuing separate calls."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "button": {"type": "string", "enum": list(BUTTON_NAMES), "description": _BUTTON_DESC},
-                "hold_ms": {"type": "number", "description": "Press duration. Default 60. Use 400+ for a 'long press'."},
-            },
-            "required": ["button"],
-        },
-    },
-    {
-        "name": "hold",
-        "description": (
-            "Hold a button down for a while — sprint, block, crouch. It "
-            "releases automatically when duration_ms elapses, so it can never "
-            "get stuck down."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "button": {"type": "string", "enum": list(BUTTON_NAMES), "description": _BUTTON_DESC},
-                "duration_ms": {"type": "number", "description": "How long to hold. Default 1000."},
+                "style": {
+                    "type": "string",
+                    "enum": ["tap", "long", "hold"],
+                    "description": (
+                        "tap = a quick press (~60ms) for jump, confirm, shoot. "
+                        "long = a deliberate press (~500ms) for charged attacks, "
+                        "hold-to-interact prompts, or menus that distinguish a "
+                        "long press. "
+                        "hold = keep it held down continuously for sprint, "
+                        "block, crouch, or accelerate; it stays down until "
+                        "duration_ms elapses or you call release. "
+                        "Defaults to tap."
+                    ),
+                },
+                "duration_ms": {
+                    "type": "number",
+                    "description": (
+                        "Override the style's duration. Only needed when you "
+                        "want a specific length: a 900ms charge, a 3s hold."
+                    ),
+                },
             },
             "required": ["button"],
         },
     },
     {
         "name": "release",
-        "description": "Release a held button early, before its duration elapses.",
+        "description": (
+            "Release a button being held with style='hold', before its "
+            "duration elapses. Stop sprinting, drop a block, let go of a charge."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -192,11 +208,32 @@ SKILL_DECLARATIONS: list[dict] = [
         },
     },
     {
+        "name": "idle",
+        "description": (
+            "Deliberately hold still for a while — waiting out a cutscene or a "
+            "cooldown, holding position, letting an enemy come to you. Inputs "
+            "ease smoothly to neutral rather than cutting out. Prefer this over "
+            "simply not calling anything: staying silent looks identical to "
+            "having crashed, and the controller will hold your last command "
+            "until it lapses."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "duration_ms": {
+                    "type": "number",
+                    "description": "How long to stay still. Default 1000.",
+                },
+                "reason": {"type": "string", "description": "Why you are waiting."},
+            },
+        },
+    },
+    {
         "name": "stop",
         "description": (
             "Drop every input immediately and return the controller to neutral. "
-            "Use when you are lost, when a cutscene starts, or when you need a "
-            "clean slate."
+            "Use when you are lost or need a clean slate. To wait on purpose, "
+            "prefer `idle`."
         ),
         "parameters": {"type": "object", "properties": {}},
     },
@@ -324,21 +361,37 @@ class SkillDispatcher:
             self.rejected += 1
             return {"status": "error", "error": f"unknown button {args.get('button')!r}",
                     "valid_buttons": list(BUTTON_NAMES)}
-        hold_ms = _num(args, "hold_ms", 60.0)
+
+        style = str(args.get("style", "tap")).strip().lower()
+        if style not in PRESS_STYLES:
+            style = "tap"
+
+        if style == "hold":
+            # A sustained press: goes through the intent bus so it inherits
+            # expiry and can never get stuck down.
+            duration = _num(args, "duration_ms", PRESS_STYLES["hold"])
+            self.bus.hold_button(button, duration)
+            self.log.add("press", f"{button} hold {duration:.0f}ms")
+            return {"status": "ok", "button": button, "style": "hold",
+                    "duration_ms": duration}
+
+        # Tap and long press are scheduled in absolute time, so their duration
+        # is exact and is never stretched by the sustain logic — a 60 ms tap
+        # has to stay 60 ms.
+        hold_ms = _num(args, "duration_ms", PRESS_STYLES[style])
         self.bus.tap(button=button, hold_ms=hold_ms)
-        self.log.add("press", f"{button} {hold_ms:.0f}ms")
-        return {"status": "ok", "button": button, "hold_ms": hold_ms}
+        self.log.add("press", f"{button} {style} {hold_ms:.0f}ms")
+        return {"status": "ok", "button": button, "style": style,
+                "duration_ms": hold_ms}
 
     def _do_hold(self, args: dict) -> dict:
-        button = normalize_button(str(args.get("button", "")))
-        if button is None:
-            self.rejected += 1
-            return {"status": "error", "error": f"unknown button {args.get('button')!r}",
-                    "valid_buttons": list(BUTTON_NAMES)}
-        duration = _num(args, "duration_ms", 1000.0)
-        self.bus.hold_button(button, duration)
-        self.log.add("hold", f"{button} {duration:.0f}ms")
-        return {"status": "ok", "button": button, "duration_ms": duration}
+        """Accepts `hold` as a synonym for press(style='hold').
+
+        Not declared as a tool — `press` covers it — but models reach for the
+        obvious verb, and answering an error there would waste a whole round
+        trip of game time.
+        """
+        return self._do_press({**args, "style": "hold"})
 
     def _do_release(self, args: dict) -> dict:
         button = normalize_button(str(args.get("button", "")))
@@ -388,6 +441,13 @@ class SkillDispatcher:
         self.log.add("combo", f"{label} x{len(steps)} {total * 1000:.0f}ms")
         return {"status": "ok", "label": label, "steps": len(steps),
                 "total_ms": round(total * 1000, 1)}
+
+    def _do_idle(self, args: dict) -> dict:
+        duration = _num(args, "duration_ms", 1000.0)
+        reason = str(args.get("reason", ""))
+        self.bus.idle(duration)
+        self.log.add("idle", f"{duration:.0f}ms {reason}"[:48])
+        return {"status": "ok", "duration_ms": duration, "holding_still": True}
 
     def _do_stop(self, args: dict) -> dict:
         self.bus.stop_all()

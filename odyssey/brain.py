@@ -77,6 +77,10 @@ HOW TO ACT
   heading beats a flurry of tiny corrections.
 - You may call several skills in a row — that is how you move and shoot at the
   same time.
+- Buttons come in three lengths, and picking the right one matters: `press`
+  with style `tap` for a quick input, `long` for charged attacks and
+  hold-to-interact prompts, `hold` to keep it down for sprinting, blocking or
+  accelerating. Call `release` to end a hold early.
 
 TIMING — this matters more than anything else here
 - Roughly 0.7 seconds of real game time passes between one skill call and your
@@ -99,8 +103,11 @@ SEEING AND AIMING
   180 is back, 270 is left.
 
 STAYING ORIENTED
-- If you are confused, stuck against geometry, or a cutscene is playing, call
-  `stop` and look before acting.
+- To wait on purpose — a cutscene, a cooldown, holding position — call `idle`.
+  Do not simply go quiet: silence is indistinguishable from having crashed, and
+  your last command keeps running until it lapses.
+- If you are confused or stuck against geometry, call `stop` and look before
+  acting.
 - If a human takes over the controller, your calls are acknowledged but ignored.
   Keep watching; you will get control back.
 

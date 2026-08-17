@@ -85,6 +85,55 @@ def test_button_aliases_are_accepted():
     assert normalize_button("nonsense") is None
 
 
+def test_press_defaults_to_a_short_tap(dispatcher, bus):
+    result = dispatcher.dispatch("press", {"button": "A"})
+    assert result["style"] == "tap"
+    scheduled = bus.snapshot().scheduled[0]
+    assert scheduled.end_at - scheduled.start_at == pytest.approx(0.06, abs=0.01)
+
+
+def test_long_press_is_held_longer_but_still_exact(dispatcher, bus):
+    result = dispatcher.dispatch("press", {"button": "A", "style": "long"})
+    assert result["style"] == "long"
+    scheduled = bus.snapshot().scheduled[0]
+    assert scheduled.end_at - scheduled.start_at == pytest.approx(0.5, abs=0.02)
+
+
+def test_hold_style_keeps_the_button_down(dispatcher, bus):
+    result = dispatcher.dispatch("press", {"button": "LEFT_SHOULDER",
+                                           "style": "hold"})
+    assert result["style"] == "hold"
+    held = {h.button for h in bus.snapshot().holds}
+    assert held == {"LEFT_SHOULDER"}
+    assert bus.snapshot().scheduled == (), "a hold is not a scheduled tap"
+
+
+def test_explicit_duration_overrides_the_style(dispatcher, bus):
+    dispatcher.dispatch("press", {"button": "A", "style": "long",
+                                  "duration_ms": 900})
+    scheduled = bus.snapshot().scheduled[0]
+    assert scheduled.end_at - scheduled.start_at == pytest.approx(0.9, abs=0.02)
+
+
+def test_unknown_style_falls_back_to_tap(dispatcher, bus):
+    result = dispatcher.dispatch("press", {"button": "A", "style": "SMASH"})
+    assert result["style"] == "tap"
+
+
+def test_hold_is_accepted_as_a_synonym_for_press_hold(dispatcher, bus):
+    """Undeclared, but models reach for the obvious verb and an error would
+    cost a whole round trip of game time."""
+    result = dispatcher.dispatch("hold", {"button": "B"})
+    assert result["status"] == "ok" and result["style"] == "hold"
+    assert {h.button for h in bus.snapshot().holds} == {"B"}
+
+
+def test_release_ends_a_held_button(dispatcher, bus):
+    dispatcher.dispatch("press", {"button": "B", "style": "hold"})
+    dispatcher.dispatch("release", {"button": "B"})
+    assert bus.snapshot().holds == ()
+
+
 def test_press_rejects_an_unknown_button_without_raising(dispatcher, bus):
     result = dispatcher.dispatch("press", {"button": "TRIANGLE"})
     assert result["status"] == "error"

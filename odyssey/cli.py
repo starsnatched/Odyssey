@@ -66,6 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Seconds an un-refreshed intent stays live. Must "
                               "outlast the gap between the model's commands "
                               "(~2.5s) or the pad drops to neutral between them.")
+    control.add_argument("--max-intent-ttl", type=float, default=4.0,
+                         help="Hard ceiling on how long any input survives. "
+                              "Must stay well below the deadman timeout.")
+    control.add_argument("--no-sustain", action="store_true",
+                         help="Honour the model's durations literally instead "
+                              "of holding inputs until its next command. "
+                              "Makes movement choppy; use for debugging.")
     control.add_argument("--aim-rate", type=float, default=1.4,
                          help="Screen widths per second at full right stick. "
                               "Tune per game; raise if aiming crawls.")
@@ -118,6 +125,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
 
     cfg.control.tick_hz = args.tick_hz
     cfg.control.default_intent_ttl_s = args.intent_ttl
+    cfg.control.max_intent_ttl_s = args.max_intent_ttl
+    cfg.control.sustain_intents = not args.no_sustain
     cfg.control.aim_rate = args.aim_rate
 
     if args.no_takeover:

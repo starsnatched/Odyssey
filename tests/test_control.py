@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from odyssey.config import ControlConfig
 from odyssey.control import ControlLoop
-from odyssey.gamepad import NullPad
+from odyssey.gamepad import GamepadState, NullPad
 from odyssey.intents import ComboStep, IntentBus
 
 
@@ -25,9 +27,15 @@ class FakeSupervisor:
         return GamepadState()
 
 
-def make_loop(**overrides) -> tuple[ControlLoop, IntentBus]:
+def make_loop(sustain: bool = False, **overrides) -> tuple[ControlLoop, IntentBus]:
+    """Most control tests want literal durations, so sustain is off by default
+    here; the tests that care about sustained inputs opt back in."""
     cfg = ControlConfig(**overrides)
-    bus = IntentBus(default_ttl=cfg.default_intent_ttl_s)
+    bus = IntentBus(
+        default_ttl=cfg.default_intent_ttl_s,
+        max_ttl=cfg.max_intent_ttl_s,
+        sustain=sustain,
+    )
     loop = ControlLoop(cfg, bus, NullPad(), FakeSupervisor())
     return loop, bus
 
@@ -132,22 +140,105 @@ def test_scheduled_trigger_overrides_a_lower_held_level():
     assert state.rt == 1.0
 
 
-def test_slew_limits_stick_movement_per_tick():
-    loop, bus = make_loop(stick_slew_rate=4.0)
-    target = loop.render(bus.snapshot(), dt=0.008)
+def _drive(loop: ControlLoop, bus: IntentBus, ticks: int, dt: float = 0.008
+           ) -> list[GamepadState]:
+    """Run the loop's render+smooth pipeline and record every tick."""
+    states = []
+    for _ in range(ticks):
+        target = loop.render(bus.snapshot(), dt=dt)
+        loop._current = loop._slew(target, dt=dt)
+        states.append(loop._current)
+    return states
+
+
+def test_stick_never_jumps_in_a_single_tick():
+    """The anti-burst guarantee: a large commanded change must arrive as a
+    curve across many ticks, never as one step."""
+    loop, bus = make_loop(stick_slew_rate=8.0, stick_smooth_time=0.09)
     bus.set_move(1.0, 0.0, duration_ms=5000)
-    target = loop.render(bus.snapshot(), dt=0.008)
+    states = _drive(loop, bus, 60)
 
-    stepped = loop._slew(target, dt=0.008)
-    # 4.0 per second * 8 ms = 0.032 max movement.
-    assert 0 < stepped.lx <= 0.033
+    deltas = [abs(b.lx - a.lx) for a, b in zip(states, states[1:])]
+    # 8.0/s * 8 ms = 0.064 ceiling per tick.
+    assert max(deltas) <= 0.065, f"single-tick jump of {max(deltas):.3f}"
+    assert states[-1].lx == pytest.approx(1.0, abs=0.02), "must still converge"
 
 
-def test_slew_does_not_smooth_buttons_or_triggers():
-    loop, bus = make_loop(stick_slew_rate=1.0)
-    bus.hold_button("A", duration_ms=5000)
+def test_motion_eases_in_rather_than_starting_at_full_speed():
+    """A linear ramp starts at maximum velocity, which reads as a twitch. The
+    critically damped filter should start gently and accelerate."""
+    loop, bus = make_loop(stick_smooth_time=0.09)
+    bus.set_move(1.0, 0.0, duration_ms=5000)
+    states = _drive(loop, bus, 12)
+
+    deltas = [abs(b.lx - a.lx) for a, b in zip(states, states[1:])]
+    assert deltas[0] < deltas[3], "should ease in, not start at full speed"
+
+
+def test_motion_does_not_overshoot():
+    """Critically damped means it settles without oscillating past the target,
+    which would show up in-game as the stick wobbling after every command."""
+    loop, bus = make_loop(stick_smooth_time=0.09)
+    bus.set_move(1.0, 0.0, duration_ms=5000)
+    states = _drive(loop, bus, 80)
+    assert max(s.lx for s in states) <= 1.0001
+
+
+def test_triggers_are_smoothed_too():
+    """An instant 0-to-1 throttle is as artificial as an instant stick."""
+    loop, bus = make_loop(trigger_smooth_time=0.06)
     bus.set_trigger("RT", 1.0, duration_ms=5000)
+    states = _drive(loop, bus, 40)
+    assert 0.0 < states[0].rt < 1.0, "trigger must not snap on the first tick"
+    assert states[-1].rt == pytest.approx(1.0, abs=0.02)
+    assert all(s.rt >= 0.0 for s in states)
+
+
+def test_buttons_are_not_smoothed():
+    """Buttons are genuinely binary; 'half pressed' is not expressible."""
+    loop, bus = make_loop()
+    bus.hold_button("A", duration_ms=5000)
     target = loop.render(bus.snapshot(), dt=0.008)
-    stepped = loop._slew(target, dt=0.008)
-    assert stepped.rt == 1.0
-    assert "A" in stepped.buttons
+    assert "A" in loop._slew(target, dt=0.008).buttons
+
+
+def test_returning_to_neutral_is_also_smooth():
+    """Expiry must fade, not cut out."""
+    loop, bus = make_loop(stick_smooth_time=0.09)
+    bus.set_move(1.0, 0.0, duration_ms=5000)
+    _drive(loop, bus, 80)
+    bus.stop_all()
+    states = _drive(loop, bus, 60)
+
+    deltas = [abs(b.lx - a.lx) for a, b in zip(states, states[1:])]
+    assert max(deltas) <= 0.065, "release must not be a single-tick drop"
+    assert states[-1].lx == pytest.approx(0.0, abs=0.02)
+
+
+def test_handing_control_back_does_not_carry_stale_velocity():
+    loop, bus = make_loop()
+    bus.set_move(1.0, 0.0, duration_ms=5000)
+    _drive(loop, bus, 5)
+    assert any(v != 0.0 for v in loop._velocity.values())
+    loop._reset_velocity()
+    assert all(v == 0.0 for v in loop._velocity.values())
+
+
+def test_deliberate_idle_renders_neutral_and_is_flagged():
+    """Idling on purpose must be distinguishable from being starved."""
+    loop, bus = make_loop()
+    bus.set_move(1.0, 1.0, duration_ms=5000)
+    bus.idle(duration_ms=5000)
+    snap = bus.snapshot()
+    assert snap.idling is True
+    assert loop.render(snap, dt=0.008).is_neutral()
+
+
+def test_a_command_cancels_a_deliberate_idle():
+    loop, bus = make_loop()
+    bus.idle(duration_ms=5000)
+    assert bus.snapshot().idling is True
+    bus.set_move(1.0, 0.0, duration_ms=5000)
+    snap = bus.snapshot()
+    assert snap.idling is False
+    assert not loop.render(snap, dt=0.008).is_neutral()

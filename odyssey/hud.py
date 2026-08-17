@@ -74,6 +74,10 @@ class Hud(threading.Thread):
             f"skills {brain.dispatcher.calls:4d}",
             pad,
         ]
+        # Starved time: pad neutral while the agent was meant to be driving.
+        # Rising numbers here are what "choppy" looks like as a measurement.
+        if stats.agent_ticks:
+            parts.append(f"starved {stats.idle_fraction * 100:4.1f}%")
         if app.control.stats.late_ticks:
             parts.append(f"late {stats.late_ticks}")
         if brain.state != "live":

@@ -119,9 +119,29 @@ class ControlConfig:
     # dropped to neutral in the gap between turns; 3.0 s spans it with margin
     # while still being far shorter than the deadman.
     default_intent_ttl_s: float = 3.0
-    # Stick movement is ramped rather than snapped, which looks less robotic
-    # and avoids tripping games' input smoothing. Units: fraction per second.
+
+    # Continuous inputs (movement, aim, triggers, held buttons) are held until
+    # the model's next command is actually due, rather than for exactly as long
+    # as it asked. Without this the pad sat neutral ~60% of the time, which is
+    # felt as the character stuttering to a stop once a second.
+    sustain_intents: bool = True
+    # Safety factor on the worst recently-observed gap between commands.
+    sustain_margin: float = 1.3
+    # Hard ceiling on any intent's lifetime, sustain included. This bounds how
+    # long a stale input can survive a quiet brain, so it must stay well below
+    # SafetyConfig.deadman_timeout_s.
+    max_intent_ttl_s: float = 4.0
+    # Ceiling on how fast an analog axis may travel, in fraction per second.
+    # Bounds the worst-case single-tick change so a large commanded jump can
+    # never appear as an instantaneous burst.
     stick_slew_rate: float = 8.0
+    # Time constant of the critically-damped filter on the sticks: roughly how
+    # long an axis takes to settle on a new target. Larger is smoother but
+    # laggier. Below ~0.05 s the easing stops being perceptible.
+    stick_smooth_time: float = 0.09
+    # Triggers settle faster — throttle and fire want to feel responsive, but
+    # still not instantaneous.
+    trigger_smooth_time: float = 0.06
     # Proportional gain for the closed-loop `aim_at` controller.
     aim_gain: float = 2.2
     # Aim is considered converged inside this radius (normalized 0-1 units).

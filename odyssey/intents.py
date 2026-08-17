@@ -21,6 +21,7 @@ import itertools
 import math
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 _ids = itertools.count(1)
@@ -114,6 +115,10 @@ class BusSnapshot:
     scheduled: tuple[Scheduled, ...]
     last_command_at: float
     command_count: int
+    # True when the agent has deliberately chosen to hold still, as opposed to
+    # simply having nothing to do. Lets telemetry separate "waiting on purpose"
+    # from "starved of commands".
+    idling: bool = False
 
 
 class IntentBus:
@@ -123,9 +128,15 @@ class IntentBus:
     thread. Every mutation is a short critical section; nothing here blocks.
     """
 
-    def __init__(self, default_ttl: float = 1.5) -> None:
+    def __init__(self, default_ttl: float = 3.0, max_ttl: float = 4.0,
+                 sustain_margin: float = 1.3, sustain: bool = True) -> None:
         self._lock = threading.Lock()
         self.default_ttl = default_ttl
+        self.max_ttl = max_ttl
+        self.sustain_margin = sustain_margin
+        self.sustain = sustain
+        # Recent gaps between model commands, used to size the sustain floor.
+        self._gaps: deque[float] = deque(maxlen=12)
         self._move: Move | None = None
         self._aim: Aim | None = None
         self._lt: Analog | None = None
@@ -134,16 +145,55 @@ class IntentBus:
         self._scheduled: list[Scheduled] = []
         self._last_command_at: float = 0.0
         self._command_count: int = 0
+        self._idle_until: float = 0.0
 
     # -- writes (called from the brain) -----------------------------------
 
-    def _touch(self) -> None:
-        self._last_command_at = time.perf_counter()
+    def _touch(self, *, keep_idle: bool = False) -> None:
+        # Any real command cancels a deliberate idle.
+        if not keep_idle:
+            self._idle_until = 0.0
+        now = time.perf_counter()
+        if self._last_command_at:
+            gap = now - self._last_command_at
+            # Ignore absurd gaps: a reconnect or a stalled turn is not the
+            # cadence we want to size continuous inputs against.
+            if 0.0 < gap < 15.0:
+                self._gaps.append(gap)
+        self._last_command_at = now
         self._command_count += 1
 
-    def _ttl(self, duration_ms: float | None) -> float:
+    def _sustain_floor(self) -> float:
+        """How long a continuous input must live to reach the next command.
+
+        The model asks for ~1000 ms of movement but its next command may be
+        2.5 s away, so honouring the request literally leaves the pad neutral
+        in between — which is felt as the character stuttering to a halt
+        several times a second.
+
+        We therefore hold continuous inputs until the next command is actually
+        due, sized from the worst gap recently observed rather than the mean:
+        the mean is dominated by the fast within-turn calls, and it is the slow
+        turn boundaries that cause the stutter.
+        """
+        if not self._gaps:
+            return self.default_ttl
+        return min(max(self._gaps) * self.sustain_margin, self.max_ttl)
+
+    def _ttl(self, duration_ms: float | None, *, sustain: bool = True) -> float:
+        """Expiry for an intent.
+
+        `sustain` applies only to continuous channels (movement, aim, triggers,
+        held buttons). Scheduled taps and combos never come through here — a
+        60 ms tap must stay 60 ms, or timing-sensitive inputs break.
+        """
         seconds = (duration_ms / 1000.0) if duration_ms else self.default_ttl
-        return time.perf_counter() + max(0.02, seconds)
+        if sustain and self.sustain:
+            seconds = max(seconds, self._sustain_floor())
+        # The cap is a safety bound: it is the longest any input can survive a
+        # brain that has gone quiet without the deadman having fired yet.
+        seconds = min(max(0.02, seconds), self.max_ttl)
+        return time.perf_counter() + seconds
 
     def set_move(self, x: float, y: float, duration_ms: float | None = None,
                  note: str = "") -> None:
@@ -230,16 +280,38 @@ class IntentBus:
             self._touch()
         return cursor - now
 
+    def idle(self, duration_ms: float | None = None) -> None:
+        """Deliberately hold neutral for a while.
+
+        Distinct from starvation. Sustain exists to stop inputs lapsing between
+        commands, but a game agent genuinely needs to stand still sometimes —
+        waiting out a cutscene, letting a cooldown finish, holding position.
+        Without an explicit way to say so, the only way to stop moving would be
+        to stop talking, which is exactly what the sustain logic is there to
+        paper over.
+        """
+        with self._lock:
+            self._clear_locked()
+            # Sustained like any other continuous channel. It renders neutral
+            # either way, but it keeps the agent's state intentional: "starved"
+            # then means precisely that the brain sent us nothing.
+            self._idle_until = self._ttl(duration_ms)
+            self._touch(keep_idle=True)
+
     def stop_all(self) -> None:
         """Drop every intent. The next tick renders a neutral pad."""
         with self._lock:
-            self._move = None
-            self._aim = None
-            self._lt = None
-            self._rt = None
-            self._holds.clear()
-            self._scheduled.clear()
+            self._clear_locked()
+            self._idle_until = 0.0
             self._touch()
+
+    def _clear_locked(self) -> None:
+        self._move = None
+        self._aim = None
+        self._lt = None
+        self._rt = None
+        self._holds.clear()
+        self._scheduled.clear()
 
     # -- reads (called from the control loop) ------------------------------
 
@@ -270,6 +342,7 @@ class IntentBus:
                 scheduled=tuple(self._scheduled),
                 last_command_at=self._last_command_at,
                 command_count=self._command_count,
+                idling=self._idle_until > now,
             )
 
     @property

@@ -1,0 +1,49 @@
+[project]
+name = "odyssey"
+version = "0.1.0"
+description = "Realtime full-duplex video game playing agent: streams gameplay video to Gemini and drives a virtual Xbox controller."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+
+dependencies = [
+    # Gemini Live API (bidirectional WebSocket streaming).
+    "google-genai>=2.18.1",
+    # Desktop Duplication API capture. Ships cp314 wheels.
+    "dxcam>=0.3.0 ; sys_platform == 'win32'",
+    # Fallback capture path, and used for monitor geometry.
+    "mss>=10.2.0",
+    # Resize + JPEG encode. cp37-abi3 wheels, so it loads on 3.14.
+    "opencv-python>=4.10",
+    "numpy>=2.0",
+    # Window handle lookup / client-rect geometry for window-targeted capture.
+    "pywin32>=310 ; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+# The virtual Xbox 360 controller. Deliberately NOT a core dependency:
+# installing it runs the ViGEmBus kernel-driver setup, which needs an
+# administrator prompt. Keeping it opt-in means `pip install -e .` never
+# silently installs a driver, and the agent degrades to dry-run without it.
+pad = ["vgamepad>=0.1.0 ; sys_platform == 'win32'"]
+
+# Alternative capture backend: Windows.Graphics.Capture. Captures a single
+# window even when it is occluded, which Desktop Duplication cannot do.
+wgc = ["windows-capture>=2.0.1 ; sys_platform == 'win32'"]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+odyssey = "odyssey.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["odyssey"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

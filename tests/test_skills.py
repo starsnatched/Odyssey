@@ -1,0 +1,160 @@
+"""The model-facing skill API: coordinate conventions, coercion, and the
+guarantee that a bad tool call can never take the session down.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from odyssey.encode import point_1000_to_unit
+from odyssey.gamepad import BUTTON_NAMES, GamepadState, normalize_button
+from odyssey.intents import IntentBus
+from odyssey.skills import SKILL_DECLARATIONS, SkillDispatcher
+
+
+@pytest.fixture()
+def bus() -> IntentBus:
+    return IntentBus(default_ttl=5.0)
+
+
+@pytest.fixture()
+def dispatcher(bus: IntentBus) -> SkillDispatcher:
+    return SkillDispatcher(bus)
+
+
+def test_every_declaration_is_well_formed():
+    names = set()
+    for decl in SKILL_DECLARATIONS:
+        assert decl["name"] not in names, "duplicate skill name"
+        names.add(decl["name"])
+        assert decl["description"].strip()
+        assert decl["parameters"]["type"] == "object"
+
+
+def test_every_declared_skill_has_a_handler(dispatcher: SkillDispatcher):
+    for decl in SKILL_DECLARATIONS:
+        assert hasattr(dispatcher, f"_do_{decl['name']}"), decl["name"]
+
+
+def test_point_conversion_is_y_x_to_x_y():
+    """The robotics models emit [y, x] on a 0-1000 grid. Getting this backwards
+    silently mirrors every aim command, so it is pinned down here."""
+    # A point near the top-right: y small, x large.
+    x, y = point_1000_to_unit(y=100, x=900)
+    assert math.isclose(x, 0.9)
+    assert math.isclose(y, 0.1)
+
+
+def test_aim_at_uses_the_pointing_convention(dispatcher, bus):
+    result = dispatcher.dispatch("aim_at", {"y": 250, "x": 750, "label": "enemy"})
+    assert result["status"] == "ok"
+    aim = bus.snapshot().aim
+    assert aim is not None and aim.target is not None
+    assert math.isclose(aim.target[0], 0.75)
+    assert math.isclose(aim.target[1], 0.25)
+
+
+def test_aim_at_clamps_out_of_range_points(dispatcher, bus):
+    dispatcher.dispatch("aim_at", {"y": -500, "x": 5000})
+    aim = bus.snapshot().aim
+    assert aim.target == (1.0, 0.0)
+
+
+def test_move_sets_a_polar_heading(dispatcher, bus):
+    dispatcher.dispatch("move", {"heading_deg": 90, "magnitude": 1.0,
+                                 "duration_ms": 500})
+    move = bus.snapshot().move
+    assert math.isclose(move.x, 1.0, abs_tol=1e-9)
+    assert math.isclose(move.y, 0.0, abs_tol=1e-9)
+
+
+def test_move_magnitude_is_clamped(dispatcher, bus):
+    dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 9.0})
+    assert bus.snapshot().move.y <= 1.0
+
+
+def test_button_aliases_are_accepted():
+    assert normalize_button("lb") == "LEFT_SHOULDER"
+    assert normalize_button("R1") == "RIGHT_SHOULDER"
+    assert normalize_button("up") == "DPAD_UP"
+    assert normalize_button("XUSB_GAMEPAD_A") == "A"
+    assert normalize_button("  a  ") == "A"
+    assert normalize_button("dpad left") == "DPAD_LEFT"
+    assert normalize_button("nonsense") is None
+
+
+def test_press_rejects_an_unknown_button_without_raising(dispatcher, bus):
+    result = dispatcher.dispatch("press", {"button": "TRIANGLE"})
+    assert result["status"] == "error"
+    # The model is told what it may actually use.
+    assert set(result["valid_buttons"]) == set(BUTTON_NAMES)
+    assert bus.snapshot().scheduled == ()
+
+
+def test_unknown_skill_is_reported_not_raised(dispatcher):
+    result = dispatcher.dispatch("teleport", {"x": 1})
+    assert result["status"] == "error"
+    assert "teleport" in result["error"]
+
+
+def test_malformed_arguments_do_not_raise(dispatcher):
+    # The model can and will emit strings where numbers belong.
+    result = dispatcher.dispatch("move", {"heading_deg": "north",
+                                          "magnitude": None})
+    assert result["status"] == "ok", "bad numbers fall back to defaults"
+
+
+def test_combo_with_no_valid_steps_is_rejected(dispatcher):
+    result = dispatcher.dispatch("combo", {"steps": [{"button": "NOPE"}, "junk"]})
+    assert result["status"] == "error"
+
+
+def test_combo_builds_a_schedule(dispatcher, bus):
+    result = dispatcher.dispatch("combo", {
+        "steps": [{"button": "A", "hold_ms": 50},
+                  {"trigger": "RT", "value": 1.0, "hold_ms": 50}],
+        "label": "shoot",
+    })
+    assert result["status"] == "ok"
+    assert result["steps"] == 2
+    assert len(bus.snapshot().scheduled) == 2
+
+
+def test_stop_clears_everything(dispatcher, bus):
+    dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 1.0})
+    dispatcher.dispatch("hold", {"button": "A"})
+    dispatcher.dispatch("stop", {})
+    snap = bus.snapshot()
+    assert snap.move is None and snap.holds == ()
+
+
+def test_note_records_plan_without_touching_the_pad(dispatcher, bus):
+    dispatcher.dispatch("note", {"observation": "low health",
+                                 "plan": "retreat and heal"})
+    assert dispatcher.plan == "retreat and heal"
+    assert bus.snapshot().move is None
+
+
+def test_trigger_side_is_normalized(dispatcher, bus):
+    dispatcher.dispatch("set_trigger", {"side": "lt", "value": 0.5})
+    assert bus.snapshot().left_trigger is not None
+
+
+def test_dispatch_warns_the_model_when_a_human_has_control(bus):
+    class HumanSupervisor:
+        mode = "human"
+
+    dispatcher = SkillDispatcher(bus, HumanSupervisor())
+    result = dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 1.0})
+    assert result["control"] == "human"
+    assert "warning" in result
+
+
+def test_gamepad_state_clamps_out_of_range_values():
+    state = GamepadState(lx=5.0, ly=-9.0, lt=3.0, rt=-1.0,
+                         buttons=frozenset({"A", "BOGUS"})).clamped()
+    assert state.lx == 1.0 and state.ly == -1.0
+    assert state.lt == 1.0 and state.rt == 0.0
+    assert state.buttons == frozenset({"A"})

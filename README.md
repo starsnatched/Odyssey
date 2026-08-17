@@ -1,0 +1,258 @@
+# Odyssey
+
+A realtime video game playing agent. It streams your screen to Gemini over a
+persistent WebSocket and drives a **virtual Xbox 360 controller** — video in and
+controller out, both flowing continuously and neither waiting on the other.
+
+Built on the [Gemini Robotics](https://ai.google.dev/gemini-api/docs/robotics-overview)
+models, which exist for exactly this shape of problem: a model that looks at a
+live camera feed and calls functions on a machine that is already moving.
+
+---
+
+## The problem, and the shape of the answer
+
+A model round trip takes a few hundred milliseconds. A game samples its
+controller 60 to 120 times a second. You cannot close that gap by asking the
+model what buttons to press each frame — by the time the answer arrives, the
+frame it described is long gone.
+
+So Odyssey splits the agent in half, the same way Gemini Robotics splits an
+orchestrator from an action model:
+
+```
+   capture thread            60 Hz   ── grabs frames, never blocks
+        │
+        │ latest-frame-wins slot (a slow reader skips frames; it never queues them)
+        ▼
+   ┌─────────────────────── Gemini Live session (one WebSocket) ────────────────┐
+   │  uplink task     ~2 Hz   ships a JPEG. Never waits for a reply.            │
+   │  pacer task      ~2 Hz   asks for a decision, one turn at a time.          │
+   │  downlink task   async   applies tool calls the instant they land.         │
+   └───────────────────────────────────┬───────────────────────────────────────┘
+                                       │ intents (durative, expiring)
+                                       ▼
+   control loop             125 Hz  ── renders intents into stick positions
+        │
+        ▼
+   virtual Xbox pad (ViGEmBus)  ──►  the game
+```
+
+The model never says "press A". It says *"move north-east at 80% for 600 ms"* or
+*"aim at the point (y=310, x=740)"*, and a deterministic local loop holds the
+sticks and hits the timings. That local loop is what actually plays the game;
+the model decides what playing it should mean.
+
+**Every intent expires.** If the model stalls, disconnects, or falls behind, the
+controller decays to neutral within about a second instead of leaving your
+character sprinting into a wall. This is the single most important property in
+the system, and it is [tested](tests/test_control.py).
+
+### What makes it full duplex
+
+The *streams* are independent — that's the part that matters. Frames keep
+uploading while the model is mid-thought, and the controller keeps executing
+the last intent regardless of what the session is doing. Neither is gated on the
+other.
+
+What it is **not**: the model does pause for each tool result. Robotics-over-Live
+supports blocking function calls only — *"Only blocking function calls are
+supported when using the Live API for robotics."* That costs nothing here,
+because every handler is bookkeeping against the intent bus and returns in
+microseconds; there's no game round trip to wait on. It's arguably better than
+the alternative: within a single turn the model keeps issuing calls as each ack
+lands, so actions stream out continuously instead of arriving in one burst.
+
+One setting does real work: `TurnCoverage.TURN_INCLUDES_ALL_INPUT`. Without it,
+streamed video outside an "activity" window can be ignored — and for a
+video-only agent, that's everything.
+
+### Measured latency
+
+Against `gemini-robotics-er-2-streaming-preview` at thinking level `low`:
+
+| | |
+|---|---|
+| Connect | ~0.4–0.5 s |
+| Turn trigger → first tool call | **~2.2–2.7 s** |
+| Between calls within a turn | **~0.7–0.8 s** |
+| Video input | **capped at 1 fps** by the API |
+
+Those numbers set `--intent-ttl` (3.0 s). An intent has to outlive the gap to
+the next command, or the pad falls to neutral between decisions. They're also
+why the skill API is durative: at a ~0.7 s floor between commands, a 200 ms
+action would leave the character idle most of the time.
+
+---
+
+## Install
+
+Windows 11, Python 3.11+.
+
+```bash
+git clone <this repo> && cd Odyssey
+uv venv && uv pip install -e .
+```
+
+### The one manual step: ViGEmBus
+
+The base install deliberately contains no controller driver, so the command
+above never touches your system configuration. To actually drive a gamepad you
+opt in explicitly — this installs `vgamepad`, which launches the ViGEmBus
+kernel-driver setup and will ask for administrator rights:
+
+```bash
+uv pip install -e ".[pad]"
+```
+
+If the installer doesn't appear, grab it directly from
+[ViGEmBus releases](https://github.com/nefarius/ViGEmBus/releases) and run the
+setup. Verify it took:
+
+```bash
+odyssey --selftest
+```
+
+That runs the real capture and control loops and plays a scripted sequence
+through the controller — no API key needed. Open
+[gamepad-tester.com](https://gamepad-tester.com) and watch the sticks move.
+If `pad backend` says `null`, the driver isn't installed and nothing will reach
+your game.
+
+### API key
+
+Put it in `.env` next to `pyproject.toml`:
+
+```bash
+GEMINI_API_KEY=your-key-here
+```
+
+Copy [`.env.example`](.env.example) if you need a starting point. `.env` is
+gitignored; `.env.example` is not, so never put a real key in it.
+
+Odyssey searches for a `.env` from the working directory upward, and also in the
+repo root, so it works from a subdirectory. Point it somewhere else with
+`--env-file PATH`.
+
+A shell variable works too, and **takes precedence** over the file — an exported
+key is never silently overridden by a stale `.env`:
+
+```bash
+$env:GEMINI_API_KEY = "your-key-here"
+```
+
+`GOOGLE_API_KEY` is accepted as a fallback, since the SDK honours it too.
+Get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+
+---
+
+## Use
+
+```bash
+odyssey --window "Hades" --game "Hades" --goal "Clear the room. Dash away from red attack telegraphs."
+```
+
+Find the exact window title first:
+
+```bash
+odyssey --list-windows
+```
+
+Stop it by **pressing END**, or just **pick up your real controller** — touching
+it hands control straight back to you, and the agent resumes a second and a half
+after you let go.
+
+### Options worth knowing
+
+| Flag | Why you'd touch it |
+|---|---|
+| `--fps 1.0` | Frames per second sent to the model. **1.0 is the API's cap** — higher is throttled, not faster. |
+| `--thinking low` | `minimal`/`low` for twitchy games, `medium`/`high` for turn-based. |
+| `--nudge-interval 1.0` | Seconds between decisions. Keep it below `--intent-ttl`, or the agent idles between turns. Main cost dial. |
+| `--aim-rate 1.4` | Per-game aim tuning. Raise if aiming crawls, lower if it overshoots. |
+| `--intent-ttl 3.0` | How long an un-refreshed command stays live. Must exceed the ~2.5 s gap to the model's next command. |
+| `--dry-run` | Run everything, touch no controller. Good for watching what it *would* do. |
+| `--media-resolution low` | Cheaper frames, at the cost of small on-screen text. |
+
+---
+
+## The skill API
+
+What the model is allowed to do, from [`skills.py`](odyssey/skills.py):
+
+| Skill | Effect |
+|---|---|
+| `move(heading_deg, magnitude, duration_ms)` | Left stick, camera-relative. 0° is forward. |
+| `aim_at(y, x, duration_ms)` | Turn until a screen point reaches the crosshair. |
+| `look(dx, dy, duration_ms)` | Open-loop camera movement. |
+| `press(button, hold_ms)` | One precisely timed tap. |
+| `hold(button, duration_ms)` / `release(button)` | Sustained press that cannot get stuck. |
+| `set_trigger(side, value, duration_ms)` | Analog trigger level. |
+| `combo(steps, label)` | A millisecond-accurate scripted sequence. |
+| `stop()` | Release everything. |
+| `note(observation, plan)` | Think out loud. Free, touches nothing. |
+
+`aim_at` takes its point as `[y, x]` normalized to 0-1000 — deliberately the
+same format the robotics models already emit for pointing, so the model's
+spatial grounding transfers with no translation layer. Between updates, a local
+estimator dead-reckons where that point has moved, and each fresh `aim_at`
+snaps the estimate back to truth.
+
+Adding a skill is a declaration in `SKILL_DECLARATIONS` plus a `_do_<name>`
+method on `SkillDispatcher`. A test asserts those two stay in sync.
+
+---
+
+## Safety
+
+Four independent layers, because a process holding a game controller needs more
+than Ctrl-C:
+
+1. **Intent expiry** (~1.5 s) — the default state of everything is "released".
+2. **Human takeover** — touch the physical pad and the agent yields mid-motion.
+   Odyssey identifies which XInput slot its *own* virtual pad occupies at
+   startup and ignores it, so it can't mistake its own output for you.
+3. **Deadman** (6 s) — brain silent for too long, everything releases.
+4. **Panic key** (END) — releases all inputs and tears the agent down.
+
+---
+
+## Caveats, stated plainly
+
+- **Don't use this in online multiplayer.** Automating input almost certainly
+  violates the game's terms of service, and anti-cheat systems treat a virtual
+  controller plus synthetic input as exactly what it looks like. Single-player,
+  local, and your own projects are the intended use.
+- **It is not good at twitch games.** Measured reaction time is ~2.5 s to the
+  first command, ~0.7 s between commands after that, against an API-imposed
+  1 fps video cap. No configuration changes this. Odyssey is at its best in
+  games where a good decision stays good for a second or two — roguelikes,
+  strategy, driving, exploration, menus and puzzles — and hopeless in fighting
+  games and competitive shooters.
+- **Aim tuning is per-game.** `--aim-rate` models how fast your camera turns.
+  There is no way to learn it automatically without feedback the agent doesn't have.
+- **Fullscreen-exclusive games may not capture.** Switch to borderless windowed.
+- **Frames are the budget.** At 2 fps a session is thousands of images. Start
+  with `--dry-run` and short sessions.
+
+---
+
+## Layout
+
+| File | Role |
+|---|---|
+| [`capture.py`](odyssey/capture.py) | Screen capture, latest-wins frame slot, window tracking |
+| [`encode.py`](odyssey/encode.py) | Downscale + JPEG, coordinate conversions |
+| [`brain.py`](odyssey/brain.py) | Live session: uplink, pacer, downlink |
+| [`skills.py`](odyssey/skills.py) | Tool declarations and dispatch |
+| [`intents.py`](odyssey/intents.py) | Expiring intent slots, aim estimator |
+| [`control.py`](odyssey/control.py) | The 125 Hz loop |
+| [`gamepad.py`](odyssey/gamepad.py) | Virtual pad output, `GamepadState` |
+| [`xinput.py`](odyssey/xinput.py) | Physical controller reading, via ctypes |
+| [`safety.py`](odyssey/safety.py) | Takeover, deadman, panic |
+| [`app.py`](odyssey/app.py) | Wiring and lifecycle |
+| [`env.py`](odyssey/env.py) | `.env` loading |
+
+```bash
+python -m pytest tests/ -q
+```

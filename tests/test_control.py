@@ -225,6 +225,54 @@ def test_handing_control_back_does_not_carry_stale_velocity():
     assert all(v == 0.0 for v in loop._velocity.values())
 
 
+def test_small_movements_are_raised_above_the_controller_deadzone():
+    """XInput discards magnitudes under ~0.24, so a 'gentle 0.1 nudge' would
+    reach the game as nothing at all."""
+    loop, bus = make_loop(stick_min_output=0.26)
+    bus.set_move(0.1, 0.0, duration_ms=5000)
+    state = loop.render(bus.snapshot(), dt=0.008)
+    assert state.lx == pytest.approx(0.26, abs=1e-6)
+
+
+def test_deadzone_scaling_preserves_direction():
+    loop, bus = make_loop(stick_min_output=0.26)
+    bus.set_move(0.06, 0.08, duration_ms=5000)  # magnitude 0.1, 3-4-5 triangle
+    state = loop.render(bus.snapshot(), dt=0.008)
+    assert (state.lx**2 + state.ly**2) ** 0.5 == pytest.approx(0.26, abs=1e-6)
+    assert state.ly / state.lx == pytest.approx(0.08 / 0.06, abs=1e-6)
+
+
+def test_zero_movement_is_never_invented():
+    """Scaling rescues commanded movement; it must not create any."""
+    loop, bus = make_loop(stick_min_output=0.26)
+    bus.set_move(0.0, 0.0, duration_ms=5000)
+    assert loop.render(bus.snapshot(), dt=0.008).is_neutral()
+
+
+def test_large_movements_are_left_alone():
+    loop, bus = make_loop(stick_min_output=0.26)
+    bus.set_move(0.8, 0.0, duration_ms=5000)
+    assert loop.render(bus.snapshot(), dt=0.008).lx == pytest.approx(0.8)
+
+
+def test_aim_output_clears_the_deadzone_when_closing_in():
+    """A proportional controller near its target emits a deflection too small
+    to register, and would stall just short of the target forever."""
+    loop, bus = make_loop(aim_gain=2.0, aim_deadzone=0.008, aim_min_output=0.26)
+    bus.set_aim_target(0.52, 0.5, duration_ms=5000)  # 2% off centre
+    state = loop.render(bus.snapshot(), dt=0.008)
+    assert abs(state.rx) >= 0.26
+
+
+def test_precise_move_is_not_stretched_by_sustain():
+    """A deliberate 150ms correction must not become a second of drift."""
+    bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain_margin=1.3)
+    bus._gaps.extend([2.0])
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=150, sustain=False)
+    assert bus.snapshot().move.expires_at - before == pytest.approx(0.15, abs=0.02)
+
+
 def test_deliberate_idle_renders_neutral_and_is_flagged():
     """Idling on purpose must be distinguishable from being starved."""
     loop, bus = make_loop()

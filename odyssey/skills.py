@@ -65,9 +65,20 @@ SKILL_DECLARATIONS: list[dict] = [
                 "duration_ms": {
                     "type": "number",
                     "description": (
-                        "How long to hold this heading. Use 800-1500; your next "
-                        "command is ~0.7s away, and anything shorter leaves the "
-                        "character idle in between."
+                        "How long to hold this heading. Use 400-1000 normally; "
+                        "your next command is ~0.5s away, so anything shorter "
+                        "leaves the character idle in between. For a fine "
+                        "adjustment use 100-250 together with precise=true."
+                    ),
+                },
+                "precise": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true for an exact, short adjustment — lining up "
+                        "with a doorway, edging toward a ledge, small "
+                        "positional corrections. The duration is then honoured "
+                        "exactly instead of being held until your next "
+                        "command. Use with a short duration_ms."
                     ),
                 },
             },
@@ -107,6 +118,16 @@ SKILL_DECLARATIONS: list[dict] = [
                 "dx": {"type": "number", "description": "Horizontal rate, -1.0 (left) to 1.0 (right)."},
                 "dy": {"type": "number", "description": "Vertical rate, -1.0 (down) to 1.0 (up)."},
                 "duration_ms": {"type": "number", "description": "How long to keep turning."},
+                "precise": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true for a small exact camera correction — nudging "
+                        "a crosshair a few degrees onto a target. Pair with a "
+                        "short duration_ms (80-200) and the turn stops exactly "
+                        "when told rather than continuing until your next "
+                        "command."
+                    ),
+                },
             },
             "required": ["dx", "dy"],
         },
@@ -272,6 +293,25 @@ class SkillLog:
     def recent(self, count: int = 6) -> list[tuple[float, str, str]]:
         return self.entries[-count:]
 
+    def repetition_run(self) -> tuple[int, str]:
+        """How many times in a row the most recent action has been repeated.
+
+        The dominant failure mode of a fast, shallow model is looping: pressing
+        the same button twenty times because each decision is made afresh with
+        no memory of the last. Screen-change detection misses it entirely — the
+        screen may well be changing — so it needs its own signal.
+        """
+        if not self.entries:
+            return 0, ""
+        _, name, detail = self.entries[-1]
+        key = (name, detail)
+        run = 0
+        for _, n, d in reversed(self.entries):
+            if (n, d) != key:
+                break
+            run += 1
+        return run, f"{name}({detail})" if detail else name
+
 
 def _num(args: dict, key: str, default: float) -> float:
     value = args.get(key, default)
@@ -330,11 +370,13 @@ class SkillDispatcher:
     def _do_move(self, args: dict) -> dict:
         heading = _num(args, "heading_deg", 0.0)
         magnitude = max(0.0, min(1.0, _num(args, "magnitude", 0.6)))
-        duration = _num(args, "duration_ms", 600.0)
-        self.bus.set_move_polar(heading, magnitude, duration)
-        self.log.add("move", f"{heading:.0f}deg @{magnitude:.2f} {duration:.0f}ms")
+        precise = bool(args.get("precise", False))
+        duration = _num(args, "duration_ms", 200.0 if precise else 600.0)
+        self.bus.set_move_polar(heading, magnitude, duration, sustain=not precise)
+        self.log.add("move", f"{heading:.0f}deg @{magnitude:.2f} {duration:.0f}ms"
+                             + (" precise" if precise else ""))
         return {"status": "ok", "heading_deg": heading, "magnitude": magnitude,
-                "duration_ms": duration}
+                "duration_ms": duration, "precise": precise}
 
     def _do_aim_at(self, args: dict) -> dict:
         y = _num(args, "y", 500.0)
@@ -350,10 +392,13 @@ class SkillDispatcher:
     def _do_look(self, args: dict) -> dict:
         dx = max(-1.0, min(1.0, _num(args, "dx", 0.0)))
         dy = max(-1.0, min(1.0, _num(args, "dy", 0.0)))
-        duration = _num(args, "duration_ms", 400.0)
-        self.bus.set_look(dx, dy, duration)
-        self.log.add("look", f"dx={dx:.2f} dy={dy:.2f} {duration:.0f}ms")
-        return {"status": "ok", "dx": dx, "dy": dy, "duration_ms": duration}
+        precise = bool(args.get("precise", False))
+        duration = _num(args, "duration_ms", 150.0 if precise else 400.0)
+        self.bus.set_look(dx, dy, duration, sustain=not precise)
+        self.log.add("look", f"dx={dx:.2f} dy={dy:.2f} {duration:.0f}ms"
+                             + (" precise" if precise else ""))
+        return {"status": "ok", "dx": dx, "dy": dy, "duration_ms": duration,
+                "precise": precise}
 
     def _do_press(self, args: dict) -> dict:
         button = normalize_button(str(args.get("button", "")))

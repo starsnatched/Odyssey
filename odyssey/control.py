@@ -125,6 +125,22 @@ def _clamp(value: float, limit: float) -> float:
     return -limit if value < -limit else limit if value > limit else value
 
 
+def _clear_deadzone(x: float, y: float, minimum: float) -> tuple[float, float]:
+    """Scale a small nonzero deflection up until the game can actually see it.
+
+    Direction is preserved; only the magnitude is raised. Exactly zero stays
+    zero, so this never invents movement — it only rescues movement that was
+    already commanded but would have been swallowed by the deadzone.
+    """
+    if minimum <= 0.0:
+        return x, y
+    magnitude = (x * x + y * y) ** 0.5
+    if magnitude <= 1e-6 or magnitude >= minimum:
+        return x, y
+    scale = minimum / magnitude
+    return x * scale, y * scale
+
+
 class ControlLoop(threading.Thread):
     """Renders intents into gamepad state at a fixed rate."""
 
@@ -161,7 +177,8 @@ class ControlLoop(threading.Thread):
         buttons: set[str] = set()
 
         if snap.move is not None:
-            lx, ly = snap.move.x, snap.move.y
+            lx, ly = _clear_deadzone(snap.move.x, snap.move.y,
+                                     self.cfg.stick_min_output)
 
         if snap.aim is not None:
             if snap.aim.target is not None:
@@ -176,8 +193,13 @@ class ControlLoop(threading.Thread):
                         rx = _clamp(self.cfg.aim_gain * err_x, self.cfg.aim_max_speed)
                         # Screen y grows downward, stick y grows upward.
                         ry = _clamp(-self.cfg.aim_gain * err_y, self.cfg.aim_max_speed)
+                        # Without this the controller converges to a deflection
+                        # too small for the game to register and stalls just
+                        # short of the target.
+                        rx, ry = _clear_deadzone(rx, ry, self.cfg.aim_min_output)
             else:
-                rx, ry = snap.aim.dx, snap.aim.dy
+                rx, ry = _clear_deadzone(snap.aim.dx, snap.aim.dy,
+                                         self.cfg.stick_min_output)
             self._last_aim_obj = snap.aim
         else:
             self._aim.clear()

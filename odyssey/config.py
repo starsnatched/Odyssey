@@ -51,11 +51,13 @@ class VisionConfig:
     # extra frames throttled or dropped, so it buys latency nothing and may
     # still be billed. Responsiveness has to come from the local control loop.
     send_fps: float = 1.0
-    # Long edge of the frame after downscaling, in pixels. 640 encodes in
-    # ~2.2 ms versus ~3.9 ms at 768, and ships 46 KB instead of 68 KB — less
-    # to encode, upload and tokenize, all of which are latency. Raise it if the
-    # model is missing small on-screen text.
-    max_edge: int = 640
+    # Long edge of the frame after downscaling, in pixels.
+    #
+    # Measured at thinking=minimal, going from 640 to 1280 cost ~30 ms
+    # (792 -> 820 ms end to end), so resolution here is close to free and the
+    # extra detail is worth having. The remaining cost is a few ms of encode
+    # and ~14 KB on the wire.
+    max_edge: int = 1024
     # JPEG quality for the uplink.
     jpeg_quality: int = 70
     # Drop a frame rather than queue it if the uplink is still busy. This is
@@ -99,19 +101,22 @@ class ModelConfig:
     # what to do next. It is also the main cost dial: halving it roughly
     # doubles token spend.
     #
-    # At minimal thinking a turn can complete in well under a second, so a 1 s
-    # floor was throttling the agent below what the model could actually
-    # deliver.
-    nudge_interval_s: float = 0.5
+    # At minimal thinking a turn can complete in well under a second, so any
+    # floor above that throttles the agent below what the model can actually
+    # deliver. This is now low enough that the real limiter is turn completion,
+    # not our pacing — turns follow each other back to back.
+    nudge_interval_s: float = 0.2
     # Reconnect backoff bounds, seconds.
     reconnect_min_s: float = 0.5
     reconnect_max_s: float = 15.0
     # Server-side frame tokenization: "low" | "medium" | "high".
     #
-    # Low roughly halves time-to-first-tool-call (1450 ms vs 2990 ms measured),
-    # because there is simply less to tokenize. Raise to medium if the model
-    # starts missing small HUD text — it costs about a second of reaction time.
-    media_resolution: str = "low"
+    # How much this costs depends entirely on thinking_level. At thinking=low,
+    # medium cost ~1.5 s; at thinking=minimal it costs ~30 ms (821 ms vs
+    # 792 ms measured), because the model is not doing extended reasoning over
+    # the extra tokens either way. So with minimal thinking, medium is worth
+    # taking. "high" is not — it cost ~400 ms.
+    media_resolution: str = "medium"
     temperature: float = 0.7
     # If a turn never completes within this long, nudge anyway. Guards against
     # a wedged turn silently stalling the agent forever. Turns legitimately run
@@ -163,9 +168,24 @@ class ControlConfig:
     # Proportional gain for the closed-loop `aim_at` controller.
     aim_gain: float = 2.2
     # Aim is considered converged inside this radius (normalized 0-1 units).
-    aim_deadzone: float = 0.02
+    # Small, so fine corrections keep working instead of being called "close
+    # enough" while still visibly off target.
+    aim_deadzone: float = 0.008
+    # Smallest stick magnitude that actually reaches the game.
+    #
+    # XInput's standard left-stick deadzone is 7849/32767 = 0.2395, and most
+    # games apply something similar. A command below that is silently
+    # discarded — so a "gentle 0.15 nudge" does literally nothing. Any nonzero
+    # deflection is therefore scaled up to clear the deadzone, preserving
+    # direction. Fine control comes from short *durations* at a perceptible
+    # magnitude, which is how a person does it too, not from tiny deflections.
+    stick_min_output: float = 0.26
     # Cap on aim stick deflection, so a far-away target doesn't whip the camera.
     aim_max_speed: float = 0.85
+    # Aim output is subject to the same deadzone problem: a proportional
+    # controller near its target emits a deflection too small to register, and
+    # would sit there forever never quite arriving.
+    aim_min_output: float = 0.26
     # Plant model for aim dead-reckoning: how far the view moves, in screen
     # widths per second, at full right-stick deflection. Game-specific; tune it
     # by watching whether the agent overshoots (too high) or crawls (too low).

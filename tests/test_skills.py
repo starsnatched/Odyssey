@@ -207,3 +207,24 @@ def test_gamepad_state_clamps_out_of_range_values():
     assert state.lx == 1.0 and state.ly == -1.0
     assert state.lt == 1.0 and state.rt == 0.0
     assert state.buttons == frozenset({"A"})
+
+
+def test_repetition_run_counts_consecutive_identical_actions(dispatcher):
+    for _ in range(4):
+        dispatcher.dispatch("press", {"button": "A"})
+    run, what = dispatcher.log.repetition_run()
+    assert run == 4
+    assert "press" in what
+
+
+def test_repetition_run_resets_when_the_action_changes(dispatcher):
+    for _ in range(3):
+        dispatcher.dispatch("press", {"button": "A"})
+    dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 1.0})
+    run, _ = dispatcher.log.repetition_run()
+    assert run == 1
+
+
+def test_repetition_run_is_empty_before_any_action(bus):
+    from odyssey.skills import SkillDispatcher
+    assert SkillDispatcher(bus).log.repetition_run() == (0, "")

@@ -79,6 +79,25 @@ def encode_frame(frame, max_edge: int, jpeg_quality: int) -> EncodedFrame | None
     )
 
 
+def scene_signature(image: np.ndarray, size: tuple[int, int] = (32, 18)) -> np.ndarray:
+    """A tiny greyscale fingerprint of a frame, for change detection.
+
+    Costs about 0.1 ms. Coarse on purpose: we want to know whether the *scene*
+    is moving, not whether a few pixels flickered.
+    """
+    small = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    if small.ndim == 3:
+        small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    return small.astype(np.int16)
+
+
+def scene_change(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean absolute difference between two signatures, 0.0 to 1.0."""
+    if a is None or b is None or a.shape != b.shape:
+        return 1.0
+    return float(np.mean(np.abs(a - b))) / 255.0
+
+
 def point_1000_to_unit(y: float, x: float) -> tuple[float, float]:
     """Convert the robotics models' `[y, x]` 0-1000 point into `(x, y)` 0-1.
 

@@ -50,17 +50,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Frames per second sent to the model. The Live API "
                             "rate-limits video input to 1 fps; higher values "
                             "are throttled, not faster.")
-    model.add_argument("--max-edge", type=int, default=640,
+    model.add_argument("--max-edge", type=int, default=1024,
                        help="Downscale frames so the long edge is this many "
                             "pixels. Smaller is lower latency; raise it if the "
                             "model misses small on-screen text.")
     model.add_argument("--quality", type=int, default=70, help="Uplink JPEG quality.")
     model.add_argument("--media-resolution", choices=["low", "medium", "high"],
-                       default="low",
+                       default="medium",
                        help="How finely the server tokenizes each frame. "
                             "Medium costs ~1s of reaction time; use it only if "
                             "the model misses small on-screen text.")
-    model.add_argument("--nudge-interval", type=float, default=0.5,
+    model.add_argument("--nudge-interval", type=float, default=0.2,
                        help="Minimum seconds between decisions. Keep it below "
                             "--intent-ttl or the agent idles between turns.")
 

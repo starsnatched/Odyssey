@@ -196,13 +196,21 @@ class IntentBus:
         return time.perf_counter() + seconds
 
     def set_move(self, x: float, y: float, duration_ms: float | None = None,
-                 note: str = "") -> None:
+                 note: str = "", sustain: bool = True) -> None:
+        """`sustain=False` honours the duration exactly.
+
+        Needed for fine adjustments: a deliberate 120 ms correction that got
+        stretched to two seconds by the sustain logic would be a drift, not an
+        adjustment.
+        """
         with self._lock:
-            self._move = Move(x=x, y=y, expires_at=self._ttl(duration_ms), note=note)
+            self._move = Move(x=x, y=y, note=note,
+                              expires_at=self._ttl(duration_ms, sustain=sustain))
             self._touch()
 
     def set_move_polar(self, heading_deg: float, magnitude: float,
-                       duration_ms: float | None = None, note: str = "") -> None:
+                       duration_ms: float | None = None, note: str = "",
+                       sustain: bool = True) -> None:
         """Heading in degrees, 0 = forward/up, increasing clockwise."""
         radians = math.radians(heading_deg)
         self.set_move(
@@ -210,19 +218,21 @@ class IntentBus:
             y=math.cos(radians) * magnitude,
             duration_ms=duration_ms,
             note=note,
+            sustain=sustain,
         )
 
     def set_aim_target(self, x: float, y: float, duration_ms: float | None = None,
-                       note: str = "") -> None:
+                       note: str = "", sustain: bool = True) -> None:
         with self._lock:
-            self._aim = Aim(target=(x, y), expires_at=self._ttl(duration_ms), note=note)
+            self._aim = Aim(target=(x, y), note=note,
+                            expires_at=self._ttl(duration_ms, sustain=sustain))
             self._touch()
 
     def set_look(self, dx: float, dy: float, duration_ms: float | None = None,
-                 note: str = "") -> None:
+                 note: str = "", sustain: bool = True) -> None:
         with self._lock:
-            self._aim = Aim(target=None, dx=dx, dy=dy,
-                            expires_at=self._ttl(duration_ms), note=note)
+            self._aim = Aim(target=None, dx=dx, dy=dy, note=note,
+                            expires_at=self._ttl(duration_ms, sustain=sustain))
             self._touch()
 
     def set_trigger(self, side: str, value: float,

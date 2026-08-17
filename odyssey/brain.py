@@ -44,7 +44,7 @@ from google import genai
 from google.genai import types
 
 from .capture import LatestFrame
-from .encode import encode_frame
+from .encode import encode_frame, scene_change, scene_signature
 from .intents import IntentBus
 from .skills import SKILL_DECLARATIONS, SkillDispatcher
 
@@ -66,68 +66,111 @@ _MEDIA_RESOLUTIONS = {
 SYSTEM_PROMPT = """\
 You are playing {game} in real time by operating an Xbox controller.
 
-You are the deliberate half of a two-part control system. A local controller
-runs at 125 Hz and holds the sticks for you; you decide *what* should happen
-over the next fraction of a second. You see the screen a couple of times per
-second, so do not try to react frame-by-frame — you will always be a little
-behind. Instead, commit to short, confident actions that stay correct for a few
-hundred milliseconds.
-
 YOUR GOAL: {goal}
 
-HOW TO ACT
-- Call skills constantly. Silence means the controller drifts back to neutral
-  and your character stops dead.
-- Every skill has a duration and expires on its own. Nothing gets stuck down,
-  so you never need a matching "release" call unless you want to stop early.
-- Prefer one decisive skill over several tentative ones. `move` with a clear
-  heading beats a flurry of tiny corrections.
-- You may call several skills in a row — that is how you move and shoot at the
-  same time.
-- Buttons come in three lengths, and picking the right one matters: `press`
-  with style `tap` for a quick input, `long` for charged attacks and
-  hold-to-interact prompts, `hold` to keep it down for sprinting, blocking or
-  accelerating. Call `release` to end a hold early.
+You are the deliberate half of a two-part control system. A local controller
+runs at 125 Hz and physically holds the sticks; you decide what it should be
+doing. You see the screen about once a second and can act about twice a second,
+so you are always slightly behind the game. Plan around that instead of
+fighting it: commit to actions that stay correct for the next second.
 
-TIMING — this matters more than anything else here
-- Roughly half a second of real game time passes between one skill call and
-  your next. The game does not pause while you think.
-- So give durations of AT LEAST 600-1200 ms. A 200 ms action leaves your
-  character standing still until your next call arrives.
-- Every call spends that half second whether or not it does anything. `note`
-  costs exactly as much game time as `move`. Use it only when a plan genuinely
-  needs recording — never twice in a row, and never just to describe what you
-  see.
-- Lead your target. By the time an action takes effect the scene has moved on,
-  so aim where things are going, not where they were.
+READ THE SCREEN BEFORE YOU ACT. Every time, establish, in order:
+ 1. Am I even in control? Gameplay, or a menu, cutscene, loading screen, death
+    screen, dialogue box? A menu needs `press`, not `move`. Getting this wrong
+    is the single most common way to waste a run.
+ 2. Where am I on screen, and which way am I facing?
+ 3. What is the most urgent thing — a threat about to hit me, an enemy exposed,
+    an objective marker, a pickup, an exit? Where is it, as a point?
+ 4. Am I actually making progress since last time? You will be told how long
+    the screen has been static. If it has not changed in a few seconds, you are
+    stuck and must do something qualitatively different.
+
+THEN ACT, in this priority order:
+ 1. Avoid dying — dodge, block, break away, heal.
+ 2. Take a clear opportunity — an exposed enemy, an open path, a pickup.
+ 3. Advance the goal.
+ 4. If none apply, explore deliberately. Never stand still by default.
+
+TIMING — the constraint everything else bends around
+- About half a second of real game time passes between one command and your
+  next, and the game does not pause while you think.
+- Give durations of 400-1000 ms. Shorter and you idle between commands; much
+  longer and you are committing blind to a scene you cannot see yet.
+- Lead your targets. Act on where things are going, not where they were.
+- Every call spends that half second, including `note`. Prefer acting. Never
+  call `note` twice in a row or merely to narrate what you see.
+- You may issue several commands in a row — that is how you move, aim and fire
+  at once. Do that rather than alternating one thing at a time.
 
 SEEING AND AIMING
-- `aim_at` takes a point as [y, x] normalized to 0-1000, exactly the pointing
-  format you already use. y is vertical from the top, x is horizontal from the
-  left. A local controller keeps tracking that point between your updates and
-  estimates how the camera has moved, so re-issue `aim_at` whenever you can see
-  the target has drifted.
-- `move` headings are relative to the camera: 0 is straight ahead, 90 is right,
-  180 is back, 270 is left.
+- `aim_at` takes a point as [y, x] normalized 0-1000 — the same pointing format
+  you already use. y is measured from the top, x from the left. A local
+  controller keeps tracking that point and estimates camera motion between your
+  updates, so re-issue it whenever the target has visibly drifted.
+- `move` headings are camera-relative: 0 ahead, 90 right, 180 back, 270 left.
+- Combine them. Strafing while aiming is nearly always better than doing one
+  and then the other.
 
-STAYING ORIENTED
-- To wait on purpose — a cutscene, a cooldown, holding position — call `idle`.
-  Do not simply go quiet: silence is indistinguishable from having crashed, and
-  your last command keeps running until it lapses.
-- If you are confused or stuck against geometry, call `stop` and look before
-  acting.
-- If a human takes over the controller, your calls are acknowledged but ignored.
+FINE ADJUSTMENTS
+- For small corrections — lining up with a doorway, edging onto a ledge,
+  nudging a crosshair a few degrees — use `precise: true` with a SHORT
+  duration (100-250 ms) and a normal magnitude.
+- Do not try to be gentle by using a tiny magnitude. The controller has a
+  deadzone: anything under about 0.25 is discarded before the game sees it, so
+  a "gentle 0.1 nudge" does literally nothing. Precision comes from a short
+  burst at a normal magnitude, exactly as a person taps a stick.
+- Without `precise`, a command is held until your next one arrives, which is
+  what keeps normal movement smooth — but it would turn a 150 ms correction
+  into a second of drift.
+
+BUTTONS
+- `press` with style `tap` for quick inputs; `long` for charged attacks and
+  hold-to-interact prompts; `hold` for sustained sprint, block, or accelerate.
+- `release` ends a hold early. `combo` runs a timed sequence with millisecond
+  precision you could not achieve by issuing separate calls.
+
+WHEN THINGS GO WRONG
+- Screen static for several seconds: you are stuck. Do not repeat what you just
+  did. Back away, turn 90 or 180 degrees, try a different button, or press
+  START or B in case an unnoticed menu is open.
+- If an action visibly failed twice, it will fail a third time. Change approach.
+- Genuinely confused: `stop`, look at the next frame, then act.
+- Deliberately waiting on a cutscene or cooldown: call `idle`, never silence.
+  Silence is indistinguishable from having crashed, and your last command keeps
+  running until it lapses.
+- A human on the physical controller: your calls are acknowledged but ignored.
   Keep watching; you will get control back.
 
-Be decisive and keep playing. Acting imperfectly beats not acting.
+Be decisive. A good action now beats a perfect action a second late.
 """
 
 
 def _status_line(app_state: dict) -> str:
-    """Compact proprioception fed back to the model with each nudge."""
+    """Proprioception and situational awareness, fed back with each nudge.
+
+    The model cannot see its own controller or remember what it just did, so
+    everything it needs to avoid repeating itself has to be restated here.
+    """
     bits = [f"t={app_state['elapsed']:.1f}s"]
     if app_state.get("mode") != "agent":
         bits.append(f"CONTROL={app_state['mode'].upper()}")
+
+    static_s = app_state.get("static_s") or 0.0
+    if static_s >= 2.5:
+        # Stated as an instruction, not a statistic: a bare number gets
+        # acknowledged and ignored, whereas this reliably changes behaviour.
+        bits.append(
+            f"WARNING: the screen has not changed for {static_s:.0f}s — you are "
+            "probably stuck or in a menu. Do something different from last time"
+        )
+
+    repeats, what = app_state.get("repetition") or (0, "")
+    if repeats >= 3:
+        bits.append(
+            f"WARNING: you have now called {what} {repeats} times in a row and "
+            "it is not working. Do something else entirely"
+        )
+
     pad = app_state.get("pad")
     if pad is not None:
         bits.append(
@@ -139,12 +182,18 @@ def _status_line(app_state: dict) -> str:
             bits.append("holding " + "+".join(sorted(pad.buttons)))
     recent = app_state.get("recent") or []
     if recent:
-        bits.append("recent: " + ", ".join(f"{n}({d})" for _, n, d in recent[-3:]))
+        bits.append("your last actions: " + ", ".join(f"{n}({d})" for _, n, d in recent))
+    if app_state.get("plan"):
+        bits.append(f"your plan: {app_state['plan']}")
     return " | ".join(bits)
 
 
 class Brain:
     """Owns the Live session and everything that flows over it."""
+
+    # Mean absolute frame difference below which the scene counts as static.
+    # Loose enough to ignore compression noise and idle animations.
+    SCENE_STATIC_THRESHOLD = 0.012
 
     def __init__(self, cfg, latest: LatestFrame, bus: IntentBus, supervisor,
                  app=None) -> None:
@@ -176,6 +225,8 @@ class Brain:
         self._want_frame = asyncio.Event()
         self._frame_sent = asyncio.Event()
         self._last_frame_captured_at: float = 0.0
+        self._prev_signature = None
+        self._scene_moved_at: float = 0.0
         # End-to-end: screen pixels existed -> controller acted on them.
         self.last_reaction_ms: float = 0.0
         self.best_reaction_ms: float = 0.0
@@ -366,12 +417,38 @@ class Brain:
                         self._last_frame_captured_at = frame.captured_at
                         last_sent = time.perf_counter()
                         self._mark_send()
+                        self._track_scene(frame.image, last_sent)
                     self._want_frame.clear()
                     self._frame_sent.set()
 
             # Fine-grained poll so an on-demand request is served promptly
             # rather than waiting out a coarse tick.
             await asyncio.sleep(0.005)
+
+    def _track_scene(self, image, now: float) -> None:
+        """Notice when the world stops moving.
+
+        An agent that cannot tell "I am stuck against a wall" from "I am making
+        progress" will happily push into that wall forever. This is the cheapest
+        possible signal for it: if consecutive frames are near-identical, the
+        scene is static, and how long it has been static goes into the prompt.
+        """
+        try:
+            signature = scene_signature(image)
+        except Exception:  # noqa: BLE001 - never let telemetry break the uplink
+            return
+        if self._prev_signature is not None:
+            if scene_change(signature, self._prev_signature) > self.SCENE_STATIC_THRESHOLD:
+                self._scene_moved_at = now
+        else:
+            self._scene_moved_at = now
+        self._prev_signature = signature
+
+    @property
+    def screen_static_s(self) -> float:
+        if not self._scene_moved_at:
+            return 0.0
+        return time.perf_counter() - self._scene_moved_at
 
     def _mark_send(self) -> None:
         now = time.perf_counter()
@@ -427,7 +504,8 @@ class Brain:
             self._turn_sent_at = time.perf_counter()
             self._awaiting_first_call = True
 
-            # Floor on turn rate, so a fast model doesn't spin us at 20 Hz.
+            # Floor on turn rate, so a fast model can't spin us. Deliberately
+            # short: the intended limiter is how long a turn takes, not this.
             await asyncio.sleep(interval)
 
     def _app_state(self) -> dict:
@@ -440,7 +518,10 @@ class Brain:
             "elapsed": elapsed,
             "mode": self.supervisor.mode,
             "pad": pad,
-            "recent": self.dispatcher.log.recent(3),
+            "recent": self.dispatcher.log.recent(4),
+            "static_s": self.screen_static_s,
+            "plan": self.dispatcher.plan,
+            "repetition": self.dispatcher.log.repetition_run(),
         }
 
     # -- downlink ----------------------------------------------------------

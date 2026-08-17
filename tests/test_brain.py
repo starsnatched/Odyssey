@@ -108,6 +108,39 @@ def test_status_line_reports_control_handover():
     assert "holding A" in line
 
 
+def test_status_line_warns_when_the_screen_has_stopped_changing():
+    """Stuck detection. Phrased as an instruction, not a statistic — a bare
+    number gets acknowledged and ignored."""
+    line = _status_line({"elapsed": 9.0, "mode": "agent", "pad": None,
+                         "recent": [], "static_s": 5.0})
+    assert "not changed for 5s" in line
+    assert "different" in line
+
+
+def test_status_line_stays_quiet_while_the_scene_is_moving():
+    line = _status_line({"elapsed": 9.0, "mode": "agent", "pad": None,
+                         "recent": [], "static_s": 0.4})
+    assert "WARNING" not in line
+
+
+def test_scene_tracking_detects_a_frozen_screen(brain: Brain):
+    import numpy as np
+    still = np.full((64, 64, 3), 40, dtype=np.uint8)
+    brain._track_scene(still, now=100.0)
+    brain._track_scene(still, now=101.0)
+    # Unchanged frames must not refresh the "last moved" timestamp.
+    assert brain._scene_moved_at == 100.0
+
+
+def test_scene_tracking_notices_real_movement(brain: Brain):
+    import numpy as np
+    a = np.full((64, 64, 3), 40, dtype=np.uint8)
+    b = np.full((64, 64, 3), 200, dtype=np.uint8)
+    brain._track_scene(a, now=100.0)
+    brain._track_scene(b, now=101.0)
+    assert brain._scene_moved_at == 101.0
+
+
 def test_status_line_omits_control_when_agent_is_driving():
     line = _status_line({"elapsed": 1.0, "mode": "agent", "pad": None, "recent": []})
     assert "CONTROL" not in line
@@ -283,3 +316,18 @@ def test_unknown_tool_call_is_answered_rather_than_dropped(brain: Brain):
 
     assert len(sent) == 1
     assert sent[0].response["status"] == "error"
+
+
+def test_status_line_calls_out_a_repeating_action():
+    """A fast shallow model's main failure is looping. Screen-change detection
+    misses it, because the screen may well be changing."""
+    line = _status_line({"elapsed": 5.0, "mode": "agent", "pad": None,
+                         "recent": [], "repetition": (7, "press(A tap 60ms)")})
+    assert "7 times in a row" in line
+    assert "something else" in line
+
+
+def test_status_line_tolerates_a_short_run():
+    line = _status_line({"elapsed": 5.0, "mode": "agent", "pad": None,
+                         "recent": [], "repetition": (2, "press(A)")})
+    assert "in a row" not in line

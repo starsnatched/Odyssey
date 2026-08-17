@@ -33,8 +33,11 @@ def test_latency_defaults_favour_reaction_time():
     """The measured 4.8x difference between these settings and the previous
     defaults is the difference between playable and not."""
     cfg = Config()
+    # thinking_level is the dominant term (620ms vs 1450ms measured).
     assert cfg.model.thinking_level == "minimal"
-    assert cfg.model.media_resolution == "low"
+    # media_resolution costs ~1.5s at thinking=low but only ~30ms at minimal,
+    # so at minimal the extra detail is worth taking.
+    assert cfg.model.media_resolution in ("low", "medium")
 
 
 def test_control_loop_outpaces_a_120hz_game():

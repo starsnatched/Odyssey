@@ -175,8 +175,9 @@ def test_sustain_applies_to_triggers_and_holds():
     bus = IntentBus(default_ttl=3.0, max_ttl=4.0, sustain_margin=1.3)
     _feed_gaps(bus, [2.0])
     before = time.perf_counter()
-    bus.set_trigger("RT", 1.0, duration_ms=200)
-    bus.hold_button("A", duration_ms=200)
+    # Above the precision threshold, so these mean "keep going".
+    bus.set_trigger("RT", 1.0, duration_ms=800)
+    bus.hold_button("A", duration_ms=800)
     snap = bus.snapshot()
     assert snap.right_trigger.expires_at - before > 2.0
     assert snap.holds[0].expires_at - before > 2.0
@@ -218,3 +219,41 @@ def test_aim_estimator_ignores_advance_without_target():
     est = AimEstimator(rate=1.0)
     est.advance(rx=1.0, ry=1.0, dt=0.5)
     assert est.target is None
+
+
+def test_short_commands_are_exact_so_fine_adjustment_is_possible():
+    """The contract, from the model's side: short means "a measured nudge".
+
+    Previously sustain overrode everything — a 200 ms camera correction became
+    a ~2.3 s turn, so no precise adjustment was possible at all.
+    """
+    bus = IntentBus(default_ttl=3.0, max_ttl=3.0, sustain_margin=1.3,
+                    precision_threshold=0.35)
+    _feed_gaps(bus, [1.8])  # would otherwise sustain to ~2.3s
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=200)
+    assert bus.snapshot().move.expires_at - before == pytest.approx(0.2, abs=0.02)
+
+
+def test_long_commands_are_held_so_there_is_no_pause_between_actions():
+    bus = IntentBus(default_ttl=3.0, max_ttl=3.0, sustain_margin=1.3,
+                    precision_threshold=0.35)
+    _feed_gaps(bus, [1.8])
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=700)
+    # 1.8 * 1.3 = 2.34, capped at max_ttl 3.0 -> 2.34s, not the 0.7s asked for.
+    assert bus.snapshot().move.expires_at - before == pytest.approx(2.34, abs=0.05)
+
+
+def test_the_threshold_is_the_only_switch():
+    """Either side of the threshold behaves differently; nothing else changes."""
+    bus = IntentBus(default_ttl=3.0, max_ttl=3.0, precision_threshold=0.35)
+    _feed_gaps(bus, [1.5])
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=349)
+    short = bus.snapshot().move.expires_at - before
+    before = time.perf_counter()
+    bus.set_move(1.0, 0.0, duration_ms=351)
+    long = bus.snapshot().move.expires_at - before
+    assert short == pytest.approx(0.349, abs=0.02)
+    assert long > 1.0

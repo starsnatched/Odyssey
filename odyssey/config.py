@@ -105,7 +105,7 @@ class ModelConfig:
     # floor above that throttles the agent below what the model can actually
     # deliver. This is now low enough that the real limiter is turn completion,
     # not our pacing — turns follow each other back to back.
-    nudge_interval_s: float = 0.2
+    nudge_interval_s: float = 0.1
     # Reconnect backoff bounds, seconds.
     reconnect_min_s: float = 0.5
     reconnect_max_s: float = 15.0
@@ -147,6 +147,11 @@ class ControlConfig:
     sustain_intents: bool = True
     # Safety factor on the worst recently-observed gap between commands.
     sustain_margin: float = 1.3
+    # A command shorter than this is taken as a deliberate precision input and
+    # is never extended. Without it, sustain overrode *everything*: a 200 ms
+    # camera correction became a ~2.3 s turn, so no fine adjustment was
+    # possible at all — the agent could only ever swing wildly past its target.
+    precision_threshold_s: float = 0.35
     # Hard ceiling on any intent's lifetime, sustain included. This bounds how
     # long a stale input can survive a quiet brain, so it must stay well below
     # SafetyConfig.deadman_timeout_s. Lowered alongside the latency work: with

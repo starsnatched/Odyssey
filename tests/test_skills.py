@@ -63,15 +63,14 @@ def test_aim_at_clamps_out_of_range_points(dispatcher, bus):
 
 
 def test_move_sets_a_polar_heading(dispatcher, bus):
-    dispatcher.dispatch("move", {"heading_deg": 90, "magnitude": 1.0,
-                                 "duration_ms": 500})
+    dispatcher.dispatch("move", {"direction": "right", "speed": 1.0})
     move = bus.snapshot().move
     assert math.isclose(move.x, 1.0, abs_tol=1e-9)
     assert math.isclose(move.y, 0.0, abs_tol=1e-9)
 
 
 def test_move_magnitude_is_clamped(dispatcher, bus):
-    dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 9.0})
+    dispatcher.dispatch("move", {"direction": "forward", "speed": 9.0})
     assert bus.snapshot().move.y <= 1.0
 
 
@@ -150,8 +149,8 @@ def test_unknown_skill_is_reported_not_raised(dispatcher):
 
 def test_malformed_arguments_do_not_raise(dispatcher):
     # The model can and will emit strings where numbers belong.
-    result = dispatcher.dispatch("move", {"heading_deg": "north",
-                                          "magnitude": None})
+    result = dispatcher.dispatch("move", {"direction": "forward",
+                                          "speed": None})
     assert result["status"] == "ok", "bad numbers fall back to defaults"
 
 
@@ -172,7 +171,7 @@ def test_combo_builds_a_schedule(dispatcher, bus):
 
 
 def test_stop_clears_everything(dispatcher, bus):
-    dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 1.0})
+    dispatcher.dispatch("move", {"direction": "forward", "speed": 1.0})
     dispatcher.dispatch("hold", {"button": "A"})
     dispatcher.dispatch("stop", {})
     snap = bus.snapshot()
@@ -196,7 +195,7 @@ def test_dispatch_warns_the_model_when_a_human_has_control(bus):
         mode = "human"
 
     dispatcher = SkillDispatcher(bus, HumanSupervisor())
-    result = dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 1.0})
+    result = dispatcher.dispatch("move", {"direction": "forward", "speed": 1.0})
     assert result["control"] == "human"
     assert "warning" in result
 
@@ -220,7 +219,7 @@ def test_repetition_run_counts_consecutive_identical_actions(dispatcher):
 def test_repetition_run_resets_when_the_action_changes(dispatcher):
     for _ in range(3):
         dispatcher.dispatch("press", {"button": "A"})
-    dispatcher.dispatch("move", {"heading_deg": 0, "magnitude": 1.0})
+    dispatcher.dispatch("move", {"direction": "forward", "speed": 1.0})
     run, _ = dispatcher.log.repetition_run()
     assert run == 1
 
@@ -228,3 +227,93 @@ def test_repetition_run_resets_when_the_action_changes(dispatcher):
 def test_repetition_run_is_empty_before_any_action(bus):
     from odyssey.skills import SkillDispatcher
     assert SkillDispatcher(bus).log.repetition_run() == (0, "")
+def test_repetition_warning_rides_on_the_tool_response(dispatcher):
+    """Blocking calls chain within one turn, so a looping model never reaches
+    the next turn's status line. The response is the only channel that gets
+    through mid-run."""
+    for _ in range(2):
+        assert "warning" not in dispatcher.dispatch("press", {"button": "A"})
+    result = dispatcher.dispatch("press", {"button": "A"})
+    assert "STOP" in result["warning"]
+    assert "3 times in a row" in result["warning"]
+
+
+def test_repetition_warning_clears_once_behaviour_changes(dispatcher):
+    for _ in range(4):
+        dispatcher.dispatch("press", {"button": "A"})
+    result = dispatcher.dispatch("move", {"direction": "right", "speed": 0.8})
+    assert "warning" not in result
+
+
+def test_move_accepts_the_four_cardinal_directions(dispatcher, bus):
+    """Naming a direction is far more reliable for a model than an angle."""
+    import math as _m
+    expected = {"forward": (0.0, 0.8), "backward": (0.0, -0.8),
+                "right": (0.8, 0.0), "left": (-0.8, 0.0)}
+    for name, (ex, ey) in expected.items():
+        dispatcher.dispatch("move", {"direction": name})
+        move = bus.snapshot().move
+        assert move.x == pytest.approx(ex, abs=0.01), name
+        assert move.y == pytest.approx(ey, abs=0.01), name
+
+
+def test_move_supports_diagonals(dispatcher, bus):
+    dispatcher.dispatch("move", {"direction": "forward_left", "speed": 1.0})
+    move = bus.snapshot().move
+    assert move.x < -0.5 and move.y > 0.5
+
+
+def test_move_rejects_an_unknown_direction_helpfully(dispatcher):
+    result = dispatcher.dispatch("move", {"direction": "widdershins"})
+    assert result["status"] == "error"
+    assert "forward" in result["valid_directions"]
+
+
+def test_move_still_accepts_a_raw_heading(dispatcher, bus):
+    """Refusing would cost a full round trip of game time over cosmetics."""
+    result = dispatcher.dispatch("move", {"heading_deg": 90, "magnitude": 1.0})
+    assert result["status"] == "ok"
+    assert bus.snapshot().move.x == pytest.approx(1.0, abs=0.01)
+
+
+def test_look_still_accepts_a_named_direction(dispatcher, bus):
+    """Kept as a convenience; erroring would cost a round trip of game time."""
+    dispatcher.dispatch("look", {"direction": "right", "speed": 1.0})
+    assert bus.snapshot().aim.dx == pytest.approx(1.0, abs=0.01)
+
+
+def test_look_takes_analog_dx_dy(dispatcher, bus):
+    """The camera needs analog control; movement does not."""
+    dispatcher.dispatch("look", {"dx": -0.35, "dy": 0.2, "duration_ms": 150})
+    aim = bus.snapshot().aim
+    assert aim.dx == pytest.approx(-0.35, abs=0.01)
+    assert aim.dy == pytest.approx(0.2, abs=0.01)
+
+
+def test_look_without_dx_dy_is_reported_with_an_example(dispatcher):
+    result = dispatcher.dispatch("look", {})
+    assert result["status"] == "error"
+    assert "dx" in result["example"]
+
+
+def test_move_is_held_until_the_next_command(dispatcher, bus):
+    """No duration argument: locomotion is continuous by construction, so
+    there is never a gap between one action ending and the next starting."""
+    import time as _t
+    bus._gaps.extend([1.5])
+    before = _t.perf_counter()
+    dispatcher.dispatch("move", {"direction": "forward"})
+    assert bus.snapshot().move.expires_at - before > 1.0
+
+
+def test_look_is_held_until_the_next_command(dispatcher, bus):
+    import time as _t
+    bus._gaps.extend([1.5])
+    before = _t.perf_counter()
+    dispatcher.dispatch("look", {"dx": 0.4, "dy": 0.0})
+    assert bus.snapshot().aim.expires_at - before > 1.0
+
+
+def test_move_to_is_gone():
+    from odyssey.skills import SKILL_DECLARATIONS
+    assert "move_to" not in {d["name"] for d in SKILL_DECLARATIONS}

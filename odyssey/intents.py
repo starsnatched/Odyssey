@@ -129,12 +129,14 @@ class IntentBus:
     """
 
     def __init__(self, default_ttl: float = 3.0, max_ttl: float = 4.0,
-                 sustain_margin: float = 1.3, sustain: bool = True) -> None:
+                 sustain_margin: float = 1.3, sustain: bool = True,
+                 precision_threshold: float = 0.35) -> None:
         self._lock = threading.Lock()
         self.default_ttl = default_ttl
         self.max_ttl = max_ttl
         self.sustain_margin = sustain_margin
         self.sustain = sustain
+        self.precision_threshold = precision_threshold
         # Recent gaps between model commands, used to size the sustain floor.
         self._gaps: deque[float] = deque(maxlen=12)
         self._move: Move | None = None
@@ -183,13 +185,36 @@ class IntentBus:
     def _ttl(self, duration_ms: float | None, *, sustain: bool = True) -> float:
         """Expiry for an intent.
 
-        `sustain` applies only to continuous channels (movement, aim, triggers,
-        held buttons). Scheduled taps and combos never come through here — a
-        60 ms tap must stay 60 ms, or timing-sensitive inputs break.
+        Sustain bridges the gap to the model's next command, but it must not
+        overrule the model. Two rules keep it honest:
+
+        One rule, stated from the model's side:
+
+            duration <  precision_threshold  -> executed exactly, then stops
+            duration >= precision_threshold  -> held until the next command
+
+        Short means "a measured nudge", long means "keep going". Previously
+        sustain applied to everything, so a 200 ms camera correction became a
+        ~2.3 s turn and fine adjustment was impossible.
+
+        Scheduled taps and combos never come through here — a 60 ms tap must
+        stay 60 ms, or timing-sensitive inputs break.
         """
-        seconds = (duration_ms / 1000.0) if duration_ms else self.default_ttl
-        if sustain and self.sustain:
-            seconds = max(seconds, self._sustain_floor())
+        sustaining = sustain and self.sustain
+
+        if duration_ms:
+            requested = duration_ms / 1000.0
+            if not sustaining or requested < self.precision_threshold:
+                seconds = requested
+            else:
+                # Deliberately not capped relative to the request. A command
+                # of this length means "keep going", and clipping it back
+                # would reintroduce exactly the pause between actions that
+                # sustain exists to remove.
+                seconds = max(requested, self._sustain_floor())
+        else:
+            seconds = self._sustain_floor() if sustaining else self.default_ttl
+
         # The cap is a safety bound: it is the longest any input can survive a
         # brain that has gone quiet without the deadman having fired yet.
         seconds = min(max(0.02, seconds), self.max_ttl)

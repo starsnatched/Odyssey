@@ -16,6 +16,7 @@ native spatial grounding without a translation step.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -31,6 +32,35 @@ _BUTTON_DESC = (
 
 # Default duration in milliseconds for each press style. "hold" is a sustained
 # press through the intent bus; the other two are exact scheduled windows.
+# Discrete movement directions -> heading in degrees. Naming a direction is far
+# more reliable for a language model than emitting an angle, and it is what a
+# person thinks in anyway: forward, back, strafe left, strafe right.
+#
+# The four cardinals are the core set. Diagonals are included because most games
+# need them, and "forward_left" is no harder for the model to emit than "left".
+MOVE_DIRECTIONS: dict[str, float] = {
+    "forward": 0.0,
+    "forward_right": 45.0,
+    "right": 90.0,
+    "backward_right": 135.0,
+    "backward": 180.0,
+    "backward_left": 225.0,
+    "left": 270.0,
+    "forward_left": 315.0,
+}
+
+# Camera directions -> right-stick vector. dy is positive-up, matching XInput.
+LOOK_DIRECTIONS: dict[str, tuple[float, float]] = {
+    "left": (-1.0, 0.0),
+    "right": (1.0, 0.0),
+    "up": (0.0, 1.0),
+    "down": (0.0, -1.0),
+    "up_left": (-0.7071, 0.7071),
+    "up_right": (0.7071, 0.7071),
+    "down_left": (-0.7071, -0.7071),
+    "down_right": (0.7071, -0.7071),
+}
+
 PRESS_STYLES: dict[str, float] = {
     "tap": 60.0,
     "long": 500.0,
@@ -43,46 +73,33 @@ SKILL_DECLARATIONS: list[dict] = [
     {
         "name": "move",
         "description": (
-            "Move the character/vehicle with the left stick, in a direction "
-            "relative to the current view. Use this for all locomotion. The "
-            "movement continues for duration_ms and then stops on its own, so "
-            "issue it repeatedly to keep moving."
+            "Move with the left stick, in a direction relative to the way the "
+            "camera is facing. This is your main locomotion command. Movement "
+            "keeps going until your next command, so there is never a pause "
+            "between actions."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "heading_deg": {
-                    "type": "number",
+                "direction": {
+                    "type": "string",
+                    "enum": list(MOVE_DIRECTIONS),
                     "description": (
-                        "Direction in degrees. 0 = forward/up, 90 = right, "
-                        "180 = backward/down, 270 = left."
+                        "Which way to go. forward, backward, left and right "
+                        "are the main four; diagonals are there when needed."
                     ),
                 },
-                "magnitude": {
-                    "type": "number",
-                    "description": "Stick deflection, 0.0 to 1.0. Use ~0.4 to walk, 1.0 to sprint.",
-                },
-                "duration_ms": {
+                "speed": {
                     "type": "number",
                     "description": (
-                        "How long to hold this heading. Use 400-1000 normally; "
-                        "your next command is ~0.5s away, so anything shorter "
-                        "leaves the character idle in between. For a fine "
-                        "adjustment use 100-250 together with precise=true."
-                    ),
-                },
-                "precise": {
-                    "type": "boolean",
-                    "description": (
-                        "Set true for an exact, short adjustment — lining up "
-                        "with a doorway, edging toward a ledge, small "
-                        "positional corrections. The duration is then honoured "
-                        "exactly instead of being held until your next "
-                        "command. Use with a short duration_ms."
+                        "0.0 to 1.0. ~0.5 to walk, 1.0 to sprint. Default 0.8. "
+                        "Movement continues until your next command, so send a "
+                        "new one to change direction and `idle` or `stop` to "
+                        "halt."
                     ),
                 },
             },
-            "required": ["heading_deg", "magnitude"],
+            "required": ["direction"],
         },
     },
     {
@@ -108,24 +125,29 @@ SKILL_DECLARATIONS: list[dict] = [
     {
         "name": "look",
         "description": (
-            "Move the camera by an open-loop amount with the right stick. Use "
-            "when there is no specific on-screen target — scanning a room, "
-            "turning around, adjusting pitch."
+            "Turn the camera with the right stick, by an explicit dx/dy rate. "
+            "The turn continues until your next command, so the rate controls "
+            "how far the camera sweeps: use small values like 0.3 for a fine "
+            "adjustment and 1.0 to spin round quickly. If you can see the "
+            "thing you want to face, prefer aim_at."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "dx": {"type": "number", "description": "Horizontal rate, -1.0 (left) to 1.0 (right)."},
-                "dy": {"type": "number", "description": "Vertical rate, -1.0 (down) to 1.0 (up)."},
-                "duration_ms": {"type": "number", "description": "How long to keep turning."},
-                "precise": {
-                    "type": "boolean",
+                "dx": {
+                    "type": "number",
                     "description": (
-                        "Set true for a small exact camera correction — nudging "
-                        "a crosshair a few degrees onto a target. Pair with a "
-                        "short duration_ms (80-200) and the turn stops exactly "
-                        "when told rather than continuing until your next "
-                        "command."
+                        "Horizontal turn rate, -1.0 (hard left) to 1.0 (hard "
+                        "right). Small values turn slowly; anything under "
+                        "about 0.25 is below the controller deadzone and is "
+                        "scaled up for you, so use duration to control how far "
+                        "the camera moves, not tiny values."
+                    ),
+                },
+                "dy": {
+                    "type": "number",
+                    "description": (
+                        "Vertical turn rate, -1.0 (look down) to 1.0 (look up)."
                     ),
                 },
             },
@@ -283,12 +305,19 @@ class SkillLog:
     """Small ring of recent skill calls, for the HUD and for debugging."""
 
     entries: list[tuple[float, str, str]] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)
     limit: int = 40
 
-    def add(self, name: str, detail: str) -> None:
+    def add(self, name: str, detail: str, key: str | None = None) -> None:
         self.entries.append((time.time(), name, detail))
+        # The repetition key deliberately ignores free text. The model varies
+        # its labels ("path ahead", "continue forward") while issuing the
+        # identical command, and keying on the display string made every
+        # repeat look like a fresh action.
+        self.keys.append(key if key is not None else detail)
         if len(self.entries) > self.limit:
             del self.entries[: len(self.entries) - self.limit]
+            del self.keys[: len(self.keys) - self.limit]
 
     def recent(self, count: int = 6) -> list[tuple[float, str, str]]:
         return self.entries[-count:]
@@ -304,10 +333,10 @@ class SkillLog:
         if not self.entries:
             return 0, ""
         _, name, detail = self.entries[-1]
-        key = (name, detail)
+        target = self.keys[-1]
         run = 0
-        for _, n, d in reversed(self.entries):
-            if (n, d) != key:
+        for key in reversed(self.keys):
+            if key != target:
                 break
             run += 1
         return run, f"{name}({detail})" if detail else name
@@ -328,6 +357,9 @@ class SkillDispatcher:
     the duplex work: the model is never waiting on the game, and the game is
     never waiting on the model.
     """
+
+    # Consecutive identical calls before the response starts pushing back.
+    REPEAT_WARN_AT = 3
 
     def __init__(self, bus: IntentBus, supervisor=None) -> None:
         self.bus = bus
@@ -363,20 +395,50 @@ class SkillDispatcher:
                     "A human is currently driving; your inputs are queued but "
                     "not reaching the game."
                 )
+
+        # Loop-breaking has to happen *here*, not in the per-turn status line.
+        # Function calls are blocking and chain within a single turn, so a model
+        # stuck repeating itself never reaches the next turn to be told about
+        # it — the tool response is the only channel that gets through mid-run.
+        repeats, what = self.log.repetition_run()
+        if repeats >= self.REPEAT_WARN_AT:
+            result["warning"] = (
+                f"STOP. You have now called {what} {repeats} times in a row "
+                "and it is plainly not working. Do something different: move "
+                "somewhere else, look around, or press a different button."
+            )
         return result
 
     # -- handlers ----------------------------------------------------------
 
+    _MOVE_ALIASES = {"back": "backward", "fwd": "forward", "ahead": "forward",
+                     "strafe_left": "left", "strafe_right": "right"}
+
     def _do_move(self, args: dict) -> dict:
-        heading = _num(args, "heading_deg", 0.0)
-        magnitude = max(0.0, min(1.0, _num(args, "magnitude", 0.6)))
-        precise = bool(args.get("precise", False))
-        duration = _num(args, "duration_ms", 200.0 if precise else 600.0)
-        self.bus.set_move_polar(heading, magnitude, duration, sustain=not precise)
-        self.log.add("move", f"{heading:.0f}deg @{magnitude:.2f} {duration:.0f}ms"
-                             + (" precise" if precise else ""))
-        return {"status": "ok", "heading_deg": heading, "magnitude": magnitude,
-                "duration_ms": duration, "precise": precise}
+        raw = str(args.get("direction", "")).strip().lower().replace("-", "_")
+        raw = self._MOVE_ALIASES.get(raw, raw)
+
+        if raw in MOVE_DIRECTIONS:
+            heading = MOVE_DIRECTIONS[raw]
+        elif "heading_deg" in args:
+            # Still accept a raw heading. Refusing would cost a whole round
+            # trip of game time to teach the model something cosmetic.
+            heading = _num(args, "heading_deg", 0.0)
+            raw = f"{heading:.0f}deg"
+        else:
+            self.rejected += 1
+            return {"status": "error",
+                    "error": f"unknown direction {args.get('direction')!r}",
+                    "valid_directions": list(MOVE_DIRECTIONS)}
+
+        speed = max(0.0, min(1.0, _num(args, "speed", _num(args, "magnitude", 0.8))))
+        # No duration: the intent is sustained until the next command, so
+        # locomotion is continuous by construction and there is no gap between
+        # one action ending and the next beginning.
+        self.bus.set_move_polar(heading, speed, None)
+        self.log.add("move", f"{raw} @{speed:.2f}", key=f"move:{raw}")
+        return {"status": "ok", "direction": raw, "speed": speed,
+                "held_until": "your next command"}
 
     def _do_aim_at(self, args: dict) -> dict:
         y = _num(args, "y", 500.0)
@@ -385,20 +447,34 @@ class SkillDispatcher:
         ux, uy = point_1000_to_unit(y, x)
         label = str(args.get("label", ""))
         self.bus.set_aim_target(ux, uy, duration, note=label)
-        self.log.add("aim_at", f"({x:.0f},{y:.0f}) {label}")
+        self.log.add("aim_at", f"({x:.0f},{y:.0f}) {label}",
+                     key=f"aim_at:{round(x / 50)}:{round(y / 50)}")
         return {"status": "ok", "target_unit": [round(ux, 3), round(uy, 3)],
                 "tracking_ms": duration}
 
     def _do_look(self, args: dict) -> dict:
-        dx = max(-1.0, min(1.0, _num(args, "dx", 0.0)))
-        dy = max(-1.0, min(1.0, _num(args, "dy", 0.0)))
-        precise = bool(args.get("precise", False))
-        duration = _num(args, "duration_ms", 150.0 if precise else 400.0)
-        self.bus.set_look(dx, dy, duration, sustain=not precise)
-        self.log.add("look", f"dx={dx:.2f} dy={dy:.2f} {duration:.0f}ms"
-                             + (" precise" if precise else ""))
-        return {"status": "ok", "dx": dx, "dy": dy, "duration_ms": duration,
-                "precise": precise}
+        raw = str(args.get("direction", "")).strip().lower().replace("-", "_")
+        if "dx" in args or "dy" in args:
+            dx = max(-1.0, min(1.0, _num(args, "dx", 0.0)))
+            dy = max(-1.0, min(1.0, _num(args, "dy", 0.0)))
+            raw = f"{dx:+.2f}/{dy:+.2f}"
+        elif raw in LOOK_DIRECTIONS:
+            # Named directions still accepted; erroring would cost a round trip.
+            speed = max(0.0, min(1.0, _num(args, "speed", 0.7)))
+            ux, uy = LOOK_DIRECTIONS[raw]
+            dx, dy = ux * speed, uy * speed
+        else:
+            self.rejected += 1
+            return {"status": "error",
+                    "error": "look needs dx and dy",
+                    "example": {"dx": 0.5, "dy": 0.0, "duration_ms": 200}}
+        # Same rule as the left stick: short is an exact correction, long
+        # means keep panning. The default is short, so `look` is a precise
+        # adjustment unless the model deliberately asks to keep turning.
+        self.bus.set_look(dx, dy, None)
+        self.log.add("look", raw, key=f"look:{raw}")
+        return {"status": "ok", "dx": round(dx, 3), "dy": round(dy, 3),
+                "held_until": "your next command"}
 
     def _do_press(self, args: dict) -> dict:
         button = normalize_button(str(args.get("button", "")))
@@ -491,7 +567,7 @@ class SkillDispatcher:
         duration = _num(args, "duration_ms", 1000.0)
         reason = str(args.get("reason", ""))
         self.bus.idle(duration)
-        self.log.add("idle", f"{duration:.0f}ms {reason}"[:48])
+        self.log.add("idle", f"{duration:.0f}ms {reason}"[:48], key="idle")
         return {"status": "ok", "duration_ms": duration, "holding_still": True}
 
     def _do_stop(self, args: dict) -> dict:

@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="How finely the server tokenizes each frame. "
                             "Medium costs ~1s of reaction time; use it only if "
                             "the model misses small on-screen text.")
-    model.add_argument("--nudge-interval", type=float, default=0.2,
+    model.add_argument("--nudge-interval", type=float, default=0.1,
                        help="Minimum seconds between decisions. Keep it below "
                             "--intent-ttl or the agent idles between turns.")
 

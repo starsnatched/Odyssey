@@ -39,6 +39,7 @@ class Odyssey:
             max_ttl=cfg.control.max_intent_ttl_s,
             sustain_margin=cfg.control.sustain_margin,
             sustain=cfg.control.sustain_intents,
+            precision_threshold=cfg.control.precision_threshold_s,
         )
         self.pad = create_pad(dry_run=cfg.dry_run)
         self.supervisor = Supervisor(cfg.safety, self.bus)

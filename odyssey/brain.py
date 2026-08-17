@@ -3,8 +3,8 @@
 Three asyncio tasks share one WebSocket, which is what makes this genuinely
 full duplex rather than a request/response loop wearing a costume:
 
-    uplink    ships a JPEG every ~500 ms, forever, no matter what the model is
-              doing. It never waits for a reply.
+    uplink    ships a JPEG at the API's 1 fps cap, forever, no matter what the
+              model is doing. It never waits for a reply.
     pacer     asks the model to act, but only when the previous turn finished,
               so observations don't pile up behind a turn that is still
               generating.
@@ -29,8 +29,11 @@ call varies almost fivefold with two settings:
 
 Hence the defaults in `config.py`. The other lever is *when* a frame is sent:
 video is capped at 1 fps, so on a fixed cadence a turn could open against an
-image a full second old. The pacer therefore pulls a fresh frame immediately
-before opening each turn, which is worth up to a second of staleness on its own.
+image a full second old. The pacer pulls a fresh frame before opening a turn —
+but only when the last one is genuinely stale, because unconditionally waiting
+for the next send slot would idle for most of a second before every turn and
+throttle the action rate below what the model can deliver. Measured end-to-end
+reaction, pixels on screen to controller acting on them: ~207 ms.
 """
 
 from __future__ import annotations
@@ -92,36 +95,33 @@ THEN ACT, in this priority order:
  4. If none apply, explore deliberately. Never stand still by default.
 
 TIMING — the constraint everything else bends around
-- About half a second of real game time passes between one command and your
+- Roughly half a second of real game time passes between one command and your
   next, and the game does not pause while you think.
-- Give durations of 400-1000 ms. Shorter and you idle between commands; much
-  longer and you are committing blind to a scene you cannot see yet.
+- Movement and camera commands persist until you replace them, so you never
+  need to re-send the same thing to keep it going — send a command when you
+  want something to CHANGE.
 - Lead your targets. Act on where things are going, not where they were.
 - Every call spends that half second, including `note`. Prefer acting. Never
   call `note` twice in a row or merely to narrate what you see.
 - You may issue several commands in a row — that is how you move, aim and fire
   at once. Do that rather than alternating one thing at a time.
 
-SEEING AND AIMING
-- `aim_at` takes a point as [y, x] normalized 0-1000 — the same pointing format
-  you already use. y is measured from the top, x from the left. A local
-  controller keeps tracking that point and estimates camera motion between your
-  updates, so re-issue it whenever the target has visibly drifted.
-- `move` headings are camera-relative: 0 ahead, 90 right, 180 back, 270 left.
-- Combine them. Strafing while aiming is nearly always better than doing one
-  and then the other.
-
-FINE ADJUSTMENTS
-- For small corrections — lining up with a doorway, edging onto a ledge,
-  nudging a crosshair a few degrees — use `precise: true` with a SHORT
-  duration (100-250 ms) and a normal magnitude.
-- Do not try to be gentle by using a tiny magnitude. The controller has a
-  deadzone: anything under about 0.25 is discarded before the game sees it, so
-  a "gentle 0.1 nudge" does literally nothing. Precision comes from a short
-  burst at a normal magnitude, exactly as a person taps a stick.
-- Without `precise`, a command is held until your next one arrives, which is
-  what keeps normal movement smooth — but it would turn a 150 ms correction
-  into a second of drift.
+MOVING AND LOOKING
+- `move` takes a plain direction relative to the camera: forward, backward,
+  left, right, or a diagonal. It keeps going until your next command, so there
+  is never a pause — send a new direction to change course, `idle` to stand
+  still, `stop` to drop everything.
+- `look` takes dx/dy turn rates: dx negative is left, positive right; dy
+  positive looks up. It also continues until your next command, so the RATE is
+  what controls how far the camera sweeps. Use ~0.3 for a fine adjustment and
+  1.0 to spin round fast.
+- `aim_at(y, x)` is better than `look` whenever you can see your target: give
+  the point in the [y, x] 0-1000 format you already use for pointing, and a
+  local controller turns the camera onto it and keeps tracking it.
+- Do not try to be gentle by using a tiny rate. The controller has a deadzone:
+  anything under about 0.25 is discarded before the game sees it, so it will be
+  scaled up for you. Fine control comes from a modest rate plus a prompt
+  follow-up command, not from tiny numbers.
 
 BUTTONS
 - `press` with style `tap` for quick inputs; `long` for charged attacks and
@@ -195,6 +195,12 @@ class Brain:
     # Loose enough to ignore compression noise and idle animations.
     SCENE_STATIC_THRESHOLD = 0.012
 
+    # How old the last-sent frame may be before a turn waits for a newer one.
+    # Above this we pay the wait; below it we open the turn immediately, which
+    # is what keeps the action rate at the model's limit rather than the video
+    # rate limit's.
+    FRESH_FRAME_MAX_STALE_S = 0.45
+
     def __init__(self, cfg, latest: LatestFrame, bus: IntentBus, supervisor,
                  app=None) -> None:
         self.cfg = cfg  # full Config
@@ -225,6 +231,7 @@ class Brain:
         self._want_frame = asyncio.Event()
         self._frame_sent = asyncio.Event()
         self._last_frame_captured_at: float = 0.0
+        self._last_frame_sent_at: float = 0.0
         self._prev_signature = None
         self._scene_moved_at: float = 0.0
         # End-to-end: screen pixels existed -> controller acted on them.
@@ -416,6 +423,7 @@ class Brain:
                         # the pixels the model is about to act on existed.
                         self._last_frame_captured_at = frame.captured_at
                         last_sent = time.perf_counter()
+                        self._last_frame_sent_at = last_sent
                         self._mark_send()
                         self._track_scene(frame.image, last_sent)
                     self._want_frame.clear()
@@ -479,16 +487,23 @@ class Brain:
             if self._stop.is_set():
                 return
 
-            # Get the freshest possible frame in front of the model before
-            # asking it to decide. Without this the turn could open against an
-            # image up to a full send-interval old.
-            self._frame_sent.clear()
-            self._want_frame.set()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    self._frame_sent.wait(), timeout=1.0 / max(
-                        self.cfg.vision.send_fps, 0.1) + 0.5
-                )
+            # Get a fresh frame in front of the model before asking it to
+            # decide — but only when the one it already has is actually stale.
+            #
+            # Video is capped at 1 fps, so unconditionally waiting for the next
+            # send slot could idle here for most of a second before every turn,
+            # throttling the action rate far below what the model can deliver.
+            # If a frame went out recently, that frame is good enough and the
+            # turn opens immediately.
+            stale = time.perf_counter() - self._last_frame_sent_at
+            if stale > self.FRESH_FRAME_MAX_STALE_S:
+                self._frame_sent.clear()
+                self._want_frame.set()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self._frame_sent.wait(),
+                        timeout=1.0 / max(self.cfg.vision.send_fps, 0.1) + 0.5,
+                    )
 
             status = _status_line(self._app_state())
             prompt = (

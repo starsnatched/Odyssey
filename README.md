@@ -167,13 +167,61 @@ therefore scaled up to clear the deadzone, direction preserved. Precision comes
 from a *short burst at a perceptible magnitude*, which is how a person taps a
 stick, not from a tiny deflection.
 
-**Sustain.** The mechanism that stops movement stuttering would stretch a
-deliberate 150 ms correction into a second of drift. So `move` and `look` take
-`precise: true`, which honours the duration exactly and skips sustain.
+**Sustain overriding the model.** The mechanism that stops movement stuttering
+was applied to *everything*, so a 200 ms camera correction became a ~2.3 s turn
+and no fine adjustment was possible at all — the agent could only swing wildly
+past its target. An opt-in `precise` flag didn't fix it, because the model never
+used it. The defaults had to be right instead.
+
+So there is now one rule, identical for both sticks:
+
+```
+duration under 300 ms  ->  executed exactly, then stops   (a measured nudge)
+duration 600 ms plus   ->  held until your next command   (continuous, no pause)
+```
+
+Short means "adjust", long means "keep going". Discrete inputs — taps, combos —
+are never stretched regardless.
 
 The same applies to the aim controller: a proportional loop near its target
 emits a deflection too small to register and stalls just short forever, so aim
 output clears the deadzone too.
+
+### Two sticks, two vocabularies
+
+They are deliberately not symmetric, because the jobs are not symmetric.
+
+**Left stick — named directions.** `move` takes `forward`, `backward`, `left`,
+`right` (plus diagonals) rather than an angle. Locomotion is genuinely discrete
+in how a player thinks about it, and naming a direction is far more reliable
+for a language model than emitting a heading in degrees.
+
+**Right stick — analog `dx`/`dy`.** Aiming is not discrete: a camera correction
+is a matter of degree, so `look` takes explicit rates. `aim_at(y, x)` closes the
+loop when there's a visible target, using the pointing format the robotics
+models natively emit.
+
+**Neither takes a duration.** Both persist until replaced, so there is no pause
+between one action ending and the next beginning — you send a command when you
+want something to *change*. Raw headings and named camera directions are still
+accepted rather than erroring; refusing a stray habit would cost a full round
+trip of game time over something cosmetic.
+
+### Pointing, not trigonometry
+
+Gemini Robotics-ER's native output modality is **pointing**: `[y, x]` normalized
+0-1000. So `move_to(y, x)` lets the model point at where it wants to go and the
+controller derives the stick heading, rather than asking a VLM to do
+trigonometry on coordinates it just estimated — error on top of error. `aim_at`
+already worked this way.
+
+The screen-point-to-heading mapping assumes a conventional third- or
+first-person camera (up the screen is further ahead). That's wrong for fixed
+isometric cameras and 2D side-scrollers, where `move` with an explicit heading
+is the escape hatch.
+
+Trajectories (`follow_path`) would be the other native ER modality, but they
+need arrival detection this agent doesn't have, so they're deliberately absent.
 
 ### Awareness
 
@@ -187,6 +235,11 @@ and stated in the prompt as instructions rather than statistics:
 - **Repetition detection** — screen-change detection misses looping entirely,
   because the screen may well be changing. So identical consecutive actions are
   counted separately, and after three the model is told what it is repeating.
+  Two details matter: the warning rides on the **tool response**, not the
+  per-turn status line, because blocking calls chain within a turn and a
+  looping model never reaches the next turn to be told; and the key ignores
+  free text, because the model varies its labels ("path ahead", "continue
+  forward") while issuing the identical command.
 
 In testing, the model went from spamming one button ~2×/second to cycling
 movement, camera and button presses. It is not a cure for a shallow model, but
@@ -300,11 +353,10 @@ What the model is allowed to do, from [`skills.py`](odyssey/skills.py):
 
 | Skill | Effect |
 |---|---|
-| `move(heading_deg, magnitude, duration_ms)` | Left stick, camera-relative. 0° is forward. |
+| `move(direction, speed)` | Left stick: forward/backward/left/right + diagonals. Persists until replaced. |
 | `aim_at(y, x, duration_ms)` | Turn until a screen point reaches the crosshair. |
-| `look(dx, dy, duration_ms)` | Open-loop camera movement. |
+| `look(dx, dy)` | Right stick, analog rate. Persists until replaced. |
 | `press(button, style, duration_ms)` | `tap` (~60 ms), `long` (~500 ms), or `hold` (sustained). |
-| `move(..., precise=true)` / `look(..., precise=true)` | Exact short correction, not held until the next command. |
 | `release(button)` | End a hold early. |
 | `set_trigger(side, value, duration_ms)` | Analog trigger level. |
 | `combo(steps, label)` | A millisecond-accurate scripted sequence. |

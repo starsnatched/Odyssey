@@ -3,8 +3,8 @@
 Three asyncio tasks share one WebSocket, which is what makes this genuinely
 full duplex rather than a request/response loop wearing a costume:
 
-    uplink    ships a JPEG at the API's 1 fps cap, forever, no matter what the
-              model is doing. It never waits for a reply.
+    uplink    ships a JPEG at the API's 1 fps cap, but not into a turn that is
+              already generating (see below). It never waits for a reply.
     pacer     asks the model to act, but only when the previous turn finished,
               so observations don't pile up behind a turn that is still
               generating.
@@ -34,6 +34,13 @@ but only when the last one is genuinely stale, because unconditionally waiting
 for the next send slot would idle for most of a second before every turn and
 throttle the action rate below what the model can deliver. Measured end-to-end
 reaction, pixels on screen to controller acting on them: ~207 ms.
+
+The other half of the pause between actions was context, not network. A turn
+with blocking function calls can chain ~25 calls over ~17 s, and streaming a
+frame every second into it left every later call in the chain attending over
+~17 frames it could not act on until the turn ended. Suppressing mid-turn
+frames, and trimming tool acknowledgements to `{"ok": 1}`, took the median gap
+between actions from ~3.2 s to ~0.8 s.
 """
 
 from __future__ import annotations
@@ -232,6 +239,8 @@ class Brain:
         self._frame_sent = asyncio.Event()
         self._last_frame_captured_at: float = 0.0
         self._last_frame_sent_at: float = 0.0
+        # True while a turn is generating; suppresses redundant frame uploads.
+        self._turn_active = False
         self._prev_signature = None
         self._scene_moved_at: float = 0.0
         # End-to-end: screen pixels existed -> controller acted on them.
@@ -405,6 +414,18 @@ class Brain:
             now = time.perf_counter()
             if now - last_sent >= min_interval:
                 requested = self._want_frame.is_set()
+                # Don't push frames into a turn that is already generating.
+                #
+                # With blocking function calls a turn can chain 25 calls over
+                # ~17 s. Streaming a frame every second into that adds ~17
+                # frames of context which every subsequent call in the chain
+                # then has to attend over — and the model cannot act on them
+                # until the turn ends anyway. Suppressing them is worth about a
+                # second per action. An explicit request from the pacer still
+                # goes through, so each turn still opens on a fresh frame.
+                if self._turn_active and not requested:
+                    await asyncio.sleep(0.005)
+                    continue
                 frame = self.latest.get()
                 if frame is not None and (requested or frame.seq != last_seq):
                     last_seq = frame.seq
@@ -518,6 +539,7 @@ class Brain:
             self.turns += 1
             self._turn_sent_at = time.perf_counter()
             self._awaiting_first_call = True
+            self._turn_active = True
 
             # Floor on turn rate, so a fast model can't spin us. Deliberately
             # short: the intended limiter is how long a turn takes, not this.
@@ -555,6 +577,7 @@ class Brain:
         while not self._stop.is_set():
             saw_message = await self._receive_turn(session)
             # Generator exhausted: the turn is over, so the pacer may go again.
+            self._turn_active = False
             self._idle.set()
             if self._session_over:
                 return
@@ -595,8 +618,10 @@ class Brain:
                         log.debug("model: %s", self.last_text)
                 if content.interrupted:
                     log.debug("turn interrupted")
+                    self._turn_active = False
                     self._idle.set()
                 if content.turn_complete:
+                    self._turn_active = False
                     self._idle.set()
 
             if message.session_resumption_update:

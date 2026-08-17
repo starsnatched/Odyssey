@@ -249,6 +249,12 @@ class ControlLoop(threading.Thread):
         stick_t = self.cfg.stick_smooth_time
         trig_t = self.cfg.trigger_smooth_time
         max_speed = self.cfg.stick_slew_rate
+        # Bound dt at the nominal tick period. Scheduling jitter occasionally
+        # hands us a longer dt, and allowing the step limit to scale with it
+        # would let a late tick emit a visibly larger jump — precisely the
+        # burst this filter exists to prevent. Erring short just means the axis
+        # moves fractionally slower after a late tick, which is invisible.
+        dt = min(dt, 1.0 / self.cfg.tick_hz)
 
         lx, vel["lx"] = _smooth_damp(cur.lx, target.lx, vel["lx"], stick_t, max_speed, dt)
         ly, vel["ly"] = _smooth_damp(cur.ly, target.ly, vel["ly"], stick_t, max_speed, dt)

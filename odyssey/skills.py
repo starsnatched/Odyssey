@@ -26,6 +26,16 @@ from .intents import ComboStep, IntentBus
 
 log = logging.getLogger(__name__)
 
+# The acknowledgement sent back for a successful skill call.
+#
+# Deliberately as small as possible: with blocking function calls the model
+# waits for this before issuing the next one, and everything in it stays in the
+# conversation for the rest of the turn. Turns run to 25 calls, so echoing the
+# arguments back was adding context — and therefore latency — to every
+# subsequent call in the chain, while telling the model nothing it had not just
+# said itself.
+_OK: dict = {"ok": 1}
+
 _BUTTON_DESC = (
     "Controller button. One of: " + ", ".join(BUTTON_NAMES) + "."
 )
@@ -380,6 +390,10 @@ class SkillDispatcher:
                 self.rejected += 1
                 return {"status": "error", "error": f"unknown skill {name!r}"}
             result = handler(args)
+            # Handlers may return the shared _OK singleton; copy before any
+            # per-call annotation so one call's warning never leaks into the next.
+            if result is _OK:
+                result = dict(_OK)
         except Exception as exc:  # noqa: BLE001 - never let a bad call kill the session
             self.rejected += 1
             log.exception("skill %s failed", name)
@@ -437,8 +451,7 @@ class SkillDispatcher:
         # one action ending and the next beginning.
         self.bus.set_move_polar(heading, speed, None)
         self.log.add("move", f"{raw} @{speed:.2f}", key=f"move:{raw}")
-        return {"status": "ok", "direction": raw, "speed": speed,
-                "held_until": "your next command"}
+        return _OK
 
     def _do_aim_at(self, args: dict) -> dict:
         y = _num(args, "y", 500.0)
@@ -449,8 +462,7 @@ class SkillDispatcher:
         self.bus.set_aim_target(ux, uy, duration, note=label)
         self.log.add("aim_at", f"({x:.0f},{y:.0f}) {label}",
                      key=f"aim_at:{round(x / 50)}:{round(y / 50)}")
-        return {"status": "ok", "target_unit": [round(ux, 3), round(uy, 3)],
-                "tracking_ms": duration}
+        return _OK
 
     def _do_look(self, args: dict) -> dict:
         raw = str(args.get("direction", "")).strip().lower().replace("-", "_")
@@ -473,8 +485,7 @@ class SkillDispatcher:
         # adjustment unless the model deliberately asks to keep turning.
         self.bus.set_look(dx, dy, None)
         self.log.add("look", raw, key=f"look:{raw}")
-        return {"status": "ok", "dx": round(dx, 3), "dy": round(dy, 3),
-                "held_until": "your next command"}
+        return _OK
 
     def _do_press(self, args: dict) -> dict:
         button = normalize_button(str(args.get("button", "")))
@@ -493,8 +504,7 @@ class SkillDispatcher:
             duration = _num(args, "duration_ms", PRESS_STYLES["hold"])
             self.bus.hold_button(button, duration)
             self.log.add("press", f"{button} hold {duration:.0f}ms")
-            return {"status": "ok", "button": button, "style": "hold",
-                    "duration_ms": duration}
+            return _OK
 
         # Tap and long press are scheduled in absolute time, so their duration
         # is exact and is never stretched by the sustain logic — a 60 ms tap
@@ -502,8 +512,7 @@ class SkillDispatcher:
         hold_ms = _num(args, "duration_ms", PRESS_STYLES[style])
         self.bus.tap(button=button, hold_ms=hold_ms)
         self.log.add("press", f"{button} {style} {hold_ms:.0f}ms")
-        return {"status": "ok", "button": button, "style": style,
-                "duration_ms": hold_ms}
+        return _OK
 
     def _do_hold(self, args: dict) -> dict:
         """Accepts `hold` as a synonym for press(style='hold').
@@ -521,7 +530,7 @@ class SkillDispatcher:
             return {"status": "error", "error": f"unknown button {args.get('button')!r}"}
         self.bus.release_button(button)
         self.log.add("release", button)
-        return {"status": "ok", "button": button}
+        return _OK
 
     def _do_set_trigger(self, args: dict) -> dict:
         side = str(args.get("side", "RT")).upper()
@@ -531,7 +540,7 @@ class SkillDispatcher:
         duration = _num(args, "duration_ms", 800.0)
         self.bus.set_trigger(side, value, duration)
         self.log.add("trigger", f"{side}={value:.2f} {duration:.0f}ms")
-        return {"status": "ok", "side": side, "value": value, "duration_ms": duration}
+        return _OK
 
     def _do_combo(self, args: dict) -> dict:
         raw_steps = args.get("steps") or []
@@ -560,23 +569,22 @@ class SkillDispatcher:
         label = str(args.get("label", "combo"))
         total = self.bus.combo(steps, label=label)
         self.log.add("combo", f"{label} x{len(steps)} {total * 1000:.0f}ms")
-        return {"status": "ok", "label": label, "steps": len(steps),
-                "total_ms": round(total * 1000, 1)}
+        return _OK
 
     def _do_idle(self, args: dict) -> dict:
         duration = _num(args, "duration_ms", 1000.0)
         reason = str(args.get("reason", ""))
         self.bus.idle(duration)
         self.log.add("idle", f"{duration:.0f}ms {reason}"[:48], key="idle")
-        return {"status": "ok", "duration_ms": duration, "holding_still": True}
+        return _OK
 
     def _do_stop(self, args: dict) -> dict:
         self.bus.stop_all()
         self.log.add("stop", "all inputs released")
-        return {"status": "ok", "released": True}
+        return _OK
 
     def _do_note(self, args: dict) -> dict:
         self.observation = str(args.get("observation", ""))[:400]
         self.plan = str(args.get("plan", ""))[:400]
         self.log.add("note", self.plan or self.observation)
-        return {"status": "ok"}
+        return _OK

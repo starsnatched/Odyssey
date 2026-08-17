@@ -49,7 +49,7 @@ def test_point_conversion_is_y_x_to_x_y():
 
 def test_aim_at_uses_the_pointing_convention(dispatcher, bus):
     result = dispatcher.dispatch("aim_at", {"y": 250, "x": 750, "label": "enemy"})
-    assert result["status"] == "ok"
+    assert result["ok"] == 1
     aim = bus.snapshot().aim
     assert aim is not None and aim.target is not None
     assert math.isclose(aim.target[0], 0.75)
@@ -86,14 +86,14 @@ def test_button_aliases_are_accepted():
 
 def test_press_defaults_to_a_short_tap(dispatcher, bus):
     result = dispatcher.dispatch("press", {"button": "A"})
-    assert result["style"] == "tap"
+    assert result["ok"] == 1
     scheduled = bus.snapshot().scheduled[0]
     assert scheduled.end_at - scheduled.start_at == pytest.approx(0.06, abs=0.01)
 
 
 def test_long_press_is_held_longer_but_still_exact(dispatcher, bus):
     result = dispatcher.dispatch("press", {"button": "A", "style": "long"})
-    assert result["style"] == "long"
+    assert result["ok"] == 1
     scheduled = bus.snapshot().scheduled[0]
     assert scheduled.end_at - scheduled.start_at == pytest.approx(0.5, abs=0.02)
 
@@ -101,7 +101,7 @@ def test_long_press_is_held_longer_but_still_exact(dispatcher, bus):
 def test_hold_style_keeps_the_button_down(dispatcher, bus):
     result = dispatcher.dispatch("press", {"button": "LEFT_SHOULDER",
                                            "style": "hold"})
-    assert result["style"] == "hold"
+    assert result["ok"] == 1
     held = {h.button for h in bus.snapshot().holds}
     assert held == {"LEFT_SHOULDER"}
     assert bus.snapshot().scheduled == (), "a hold is not a scheduled tap"
@@ -116,14 +116,16 @@ def test_explicit_duration_overrides_the_style(dispatcher, bus):
 
 def test_unknown_style_falls_back_to_tap(dispatcher, bus):
     result = dispatcher.dispatch("press", {"button": "A", "style": "SMASH"})
-    assert result["style"] == "tap"
+    assert result["ok"] == 1
+    scheduled = bus.snapshot().scheduled[0]
+    assert scheduled.end_at - scheduled.start_at == pytest.approx(0.06, abs=0.01)
 
 
 def test_hold_is_accepted_as_a_synonym_for_press_hold(dispatcher, bus):
     """Undeclared, but models reach for the obvious verb and an error would
     cost a whole round trip of game time."""
     result = dispatcher.dispatch("hold", {"button": "B"})
-    assert result["status"] == "ok" and result["style"] == "hold"
+    assert result["ok"] == 1
     assert {h.button for h in bus.snapshot().holds} == {"B"}
 
 
@@ -151,7 +153,7 @@ def test_malformed_arguments_do_not_raise(dispatcher):
     # The model can and will emit strings where numbers belong.
     result = dispatcher.dispatch("move", {"direction": "forward",
                                           "speed": None})
-    assert result["status"] == "ok", "bad numbers fall back to defaults"
+    assert result["ok"] == 1, "bad numbers fall back to defaults"
 
 
 def test_combo_with_no_valid_steps_is_rejected(dispatcher):
@@ -165,8 +167,7 @@ def test_combo_builds_a_schedule(dispatcher, bus):
                   {"trigger": "RT", "value": 1.0, "hold_ms": 50}],
         "label": "shoot",
     })
-    assert result["status"] == "ok"
-    assert result["steps"] == 2
+    assert result["ok"] == 1
     assert len(bus.snapshot().scheduled) == 2
 
 
@@ -272,7 +273,7 @@ def test_move_rejects_an_unknown_direction_helpfully(dispatcher):
 def test_move_still_accepts_a_raw_heading(dispatcher, bus):
     """Refusing would cost a full round trip of game time over cosmetics."""
     result = dispatcher.dispatch("move", {"heading_deg": 90, "magnitude": 1.0})
-    assert result["status"] == "ok"
+    assert result["ok"] == 1
     assert bus.snapshot().move.x == pytest.approx(1.0, abs=0.01)
 
 
@@ -317,3 +318,17 @@ def test_look_is_held_until_the_next_command(dispatcher, bus):
 def test_move_to_is_gone():
     from odyssey.skills import SKILL_DECLARATIONS
     assert "move_to" not in {d["name"] for d in SKILL_DECLARATIONS}
+
+
+def test_success_responses_are_tiny(dispatcher):
+    """With blocking calls the model waits on each ack, and everything in it
+    stays in context for the rest of a turn that can run to 25 calls."""
+    result = dispatcher.dispatch("move", {"direction": "forward"})
+    assert result == {"ok": 1}
+
+
+def test_a_warning_on_one_call_does_not_leak_into_the_next(dispatcher):
+    for _ in range(4):
+        dispatcher.dispatch("press", {"button": "A"})
+    assert "warning" in dispatcher.dispatch("press", {"button": "A"})
+    assert "warning" not in dispatcher.dispatch("move", {"direction": "left"})

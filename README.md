@@ -119,6 +119,35 @@ decisions. They're also why the skill API is durative: at a ~0.5 s floor
 between commands, a 200 ms action would leave the character idle most of the
 time — unless it is explicitly `precise`.
 
+### The pause between actions
+
+Two things made the agent act roughly once every 3 seconds, and neither was the
+network.
+
+**Frames streamed into a live turn.** With blocking function calls a single
+turn can chain ~25 calls over ~17 s. The uplink was pushing a frame every
+second throughout, so a turn accumulated ~17 frames of context that every later
+call in the chain had to attend over — and that the model could not act on
+until the turn ended anyway. Frames are now suppressed while a turn is
+generating; the pacer still pulls a fresh one before each turn opens, so every
+decision still starts from current video.
+
+**Verbose tool acknowledgements.** Each reply echoed the arguments back, and
+everything in it stayed in context for the rest of the turn. They are now
+`{"ok": 1}`.
+
+Measured over 60 s live sessions, median gap between actions:
+
+| | |
+|---|---|
+| Before | ~3168 ms |
+| Suppressing mid-turn frames | ~1160 ms |
+| Plus terse acknowledgements | **~789 ms** |
+
+Actions per session went from 46 to 71. This is a real trade against full
+duplex — the model no longer sees the world change mid-turn — and it is the
+right trade only because it cannot act on those frames until the turn closes.
+
 ### Keeping output continuous
 
 Two mechanisms stop the agent from stuttering, and both are measured rather

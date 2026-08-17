@@ -154,13 +154,13 @@ def _drive(loop: ControlLoop, bus: IntentBus, ticks: int, dt: float = 0.008
 def test_stick_never_jumps_in_a_single_tick():
     """The anti-burst guarantee: a large commanded change must arrive as a
     curve across many ticks, never as one step."""
-    loop, bus = make_loop(stick_slew_rate=8.0, stick_smooth_time=0.09)
+    loop, bus = make_loop()  # shipping defaults
+    ceiling = loop.cfg.stick_slew_rate * 0.008
     bus.set_move(1.0, 0.0, duration_ms=5000)
     states = _drive(loop, bus, 60)
 
     deltas = [abs(b.lx - a.lx) for a, b in zip(states, states[1:])]
-    # 8.0/s * 8 ms = 0.064 ceiling per tick.
-    assert max(deltas) <= 0.065, f"single-tick jump of {max(deltas):.3f}"
+    assert max(deltas) <= ceiling * 1.001, f"single-tick jump of {max(deltas):.4f}"
     assert states[-1].lx == pytest.approx(1.0, abs=0.02), "must still converge"
 
 
@@ -204,14 +204,15 @@ def test_buttons_are_not_smoothed():
 
 def test_returning_to_neutral_is_also_smooth():
     """Expiry must fade, not cut out."""
-    loop, bus = make_loop(stick_smooth_time=0.09)
+    loop, bus = make_loop()  # shipping defaults
+    ceiling = loop.cfg.stick_slew_rate * 0.008
     bus.set_move(1.0, 0.0, duration_ms=5000)
     _drive(loop, bus, 80)
     bus.stop_all()
     states = _drive(loop, bus, 60)
 
     deltas = [abs(b.lx - a.lx) for a, b in zip(states, states[1:])]
-    assert max(deltas) <= 0.065, "release must not be a single-tick drop"
+    assert max(deltas) <= ceiling * 1.001, "release must not be a single-tick drop"
     assert states[-1].lx == pytest.approx(0.0, abs=0.02)
 
 

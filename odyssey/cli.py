@@ -43,30 +43,35 @@ def build_parser() -> argparse.ArgumentParser:
     model.add_argument("--model", default=Config().model.model,
                        help="Live API model id.")
     model.add_argument("--thinking", choices=["minimal", "low", "medium", "high"],
-                       default="low",
-                       help="Reasoning depth. Higher is smarter and slower.")
+                       default="minimal",
+                       help="Reasoning depth. Higher is smarter and much "
+                            "slower: minimal reacts in ~0.6s, low in ~1.5s.")
     model.add_argument("--fps", type=float, default=1.0, dest="send_fps",
                        help="Frames per second sent to the model. The Live API "
                             "rate-limits video input to 1 fps; higher values "
                             "are throttled, not faster.")
-    model.add_argument("--max-edge", type=int, default=768,
-                       help="Downscale frames so the long edge is this many pixels.")
-    model.add_argument("--quality", type=int, default=72, help="Uplink JPEG quality.")
+    model.add_argument("--max-edge", type=int, default=640,
+                       help="Downscale frames so the long edge is this many "
+                            "pixels. Smaller is lower latency; raise it if the "
+                            "model misses small on-screen text.")
+    model.add_argument("--quality", type=int, default=70, help="Uplink JPEG quality.")
     model.add_argument("--media-resolution", choices=["low", "medium", "high"],
-                       default="medium",
-                       help="How finely the server tokenizes each frame.")
-    model.add_argument("--nudge-interval", type=float, default=1.0,
+                       default="low",
+                       help="How finely the server tokenizes each frame. "
+                            "Medium costs ~1s of reaction time; use it only if "
+                            "the model misses small on-screen text.")
+    model.add_argument("--nudge-interval", type=float, default=0.5,
                        help="Minimum seconds between decisions. Keep it below "
                             "--intent-ttl or the agent idles between turns.")
 
     control = parser.add_argument_group("control")
     control.add_argument("--tick-hz", type=float, default=125.0,
                          help="Control loop rate.")
-    control.add_argument("--intent-ttl", type=float, default=3.0,
+    control.add_argument("--intent-ttl", type=float, default=2.0,
                          help="Seconds an un-refreshed intent stays live. Must "
                               "outlast the gap between the model's commands "
                               "(~2.5s) or the pad drops to neutral between them.")
-    control.add_argument("--max-intent-ttl", type=float, default=4.0,
+    control.add_argument("--max-intent-ttl", type=float, default=3.0,
                          help="Hard ceiling on how long any input survives. "
                               "Must stay well below the deadman timeout.")
     control.add_argument("--no-sustain", action="store_true",

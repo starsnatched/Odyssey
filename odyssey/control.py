@@ -108,6 +108,16 @@ def _smooth_damp(
     if (target - current > 0.0) == (result > target):
         result = target
         velocity = (result - target) / dt if dt > 0 else 0.0
+
+    # Hard per-tick bound. `max_speed` above only limits the distance the
+    # filter considers, not the step it actually takes, so with a short time
+    # constant the filter can still move further in one tick than intended.
+    # This is the guarantee that no commanded change ever lands as a burst.
+    step_limit = max_speed * dt
+    if result - current > step_limit:
+        result = current + step_limit
+    elif current - result > step_limit:
+        result = current - step_limit
     return result, velocity
 
 

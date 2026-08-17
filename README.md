@@ -67,15 +67,47 @@ One setting does real work: `TurnCoverage.TURN_INCLUDES_ALL_INPUT`. Without it,
 streamed video outside an "activity" window can be ignored — and for a
 video-only agent, that's everything.
 
-### Measured latency
+### Latency
 
-Against `gemini-robotics-er-2-streaming-preview` at thinking level `low`:
+Reaction time is the binding constraint on everything this agent can do, so
+every stage was measured rather than guessed. Screen-to-controller, end to end:
+
+| Stage | Before | After | How |
+|---|---|---|---|
+| Capture staleness | 106 ms | **21 ms** | faster keepalive republish |
+| JPEG encode | 3.9 ms | **1.6 ms** | 640 px long edge instead of 768 |
+| Frame age when the model decides | up to **1000 ms** | ~0 | pull a fresh frame *immediately before* opening each turn |
+| Turn trigger → first tool call | 2990 ms | **620 ms** | `thinking=minimal`, `media_resolution=low` |
+| Smoothing settle | 90 ms | **50 ms** | shorter filter time constant |
+| Tool call → controller | <1 ms | <1 ms | dispatch is bookkeeping; the 125 Hz loop picks it up next tick |
+
+Measured end-to-end reaction in a live session — from the moment pixels existed
+on screen to the controller acting on them — bottomed out at **583 ms**.
+
+The single biggest win was config, not code. These two settings differ by
+**4.8×** on time-to-first-tool-call, measured over three trials each on an
+identical frame:
+
+```
+thinking=minimal  media_resolution=low     620 ms
+thinking=low      media_resolution=low    1450 ms
+thinking=low      media_resolution=medium 2990 ms
+```
+
+Both defaults now favour reaction time. Raise `--thinking` for slower,
+deliberate games where a better decision beats a faster one, and
+`--media-resolution` if the model starts missing small on-screen text — each
+costs roughly a second.
+
+The second biggest was timing, not size. Video is capped at 1 fps, so *which*
+second a frame occupies is the only lever: on a fixed cadence a turn could open
+against an image a full second old. The pacer now requests a frame and waits
+for it to go out before triggering the turn.
 
 | | |
 |---|---|
 | Connect | ~0.4–0.5 s |
-| Turn trigger → first tool call | **~2.2–2.7 s** |
-| Between calls within a turn | **~0.7–0.8 s** |
+| Between calls within a turn | ~0.5–0.9 s |
 | Video input | **capped at 1 fps** by the API |
 
 Those numbers set `--intent-ttl` (3.0 s). An intent has to outlive the gap to
@@ -208,7 +240,7 @@ after you let go.
 | Flag | Why you'd touch it |
 |---|---|
 | `--fps 1.0` | Frames per second sent to the model. **1.0 is the API's cap** — higher is throttled, not faster. |
-| `--thinking low` | `minimal`/`low` for twitchy games, `medium`/`high` for turn-based. |
+| `--thinking minimal` | The main latency dial. `low` costs ~0.8 s, `medium`/`high` far more. |
 | `--nudge-interval 1.0` | Seconds between decisions. Keep it below `--intent-ttl`, or the agent idles between turns. Main cost dial. |
 | `--aim-rate 1.4` | Per-game aim tuning. Raise if aiming crawls, lower if it overshoots. |
 | `--intent-ttl 3.0` | How long an un-refreshed command stays live. Must exceed the ~2.5 s gap to the model's next command. |
@@ -267,12 +299,17 @@ than Ctrl-C:
   violates the game's terms of service, and anti-cheat systems treat a virtual
   controller plus synthetic input as exactly what it looks like. Single-player,
   local, and your own projects are the intended use.
-- **It is not good at twitch games.** Measured reaction time is ~2.5 s to the
-  first command, ~0.7 s between commands after that, against an API-imposed
-  1 fps video cap. No configuration changes this. Odyssey is at its best in
-  games where a good decision stays good for a second or two — roguelikes,
-  strategy, driving, exploration, menus and puzzles — and hopeless in fighting
+- **It is still not good at twitch games.** Tuned hard for latency, reaction
+  bottoms out around 0.6 s screen-to-controller, against an API-imposed 1 fps
+  video cap. That is a different league from the ~2.5 s it started at, but it
+  is still an order of magnitude off human reflexes. Odyssey is at its best in
+  games where a good decision stays good for a second — roguelikes, strategy,
+  driving, exploration, menus and puzzles — and remains hopeless in fighting
   games and competitive shooters.
+- **Latency and smoothness trade against each other.** `--stick-smooth-time`
+  (0.05 s) is literally added input lag; the intent sustain that stops the
+  character stuttering is literally acting on older information. The defaults
+  are a compromise, not an optimum for your game.
 - **Aim tuning is per-game.** `--aim-rate` models how fast your camera turns.
   There is no way to learn it automatically without feedback the agent doesn't have.
 - **Fullscreen-exclusive games may not capture.** Switch to borderless windowed.

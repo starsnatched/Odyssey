@@ -271,7 +271,10 @@ class CaptureThread(threading.Thread):
             raise RuntimeError(f"dxcam found no output at index {self.cfg.monitor}")
 
         period = 1.0 / max(self.cfg.target_fps, 1)
-        keepalive = 0.2  # republish a static screen at ~5 Hz
+        # Republish a static screen often enough that the newest available
+        # frame is never meaningfully stale. Costs nothing — it re-publishes
+        # the same array — and it keeps the uplink's on-demand grab fresh.
+        keepalive = 0.05
 
         last_image = self._grab_once_mss(self._region)
         last_publish = 0.0

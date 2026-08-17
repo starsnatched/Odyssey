@@ -70,7 +70,9 @@ class Hud(threading.Thread):
             f"[{badge}]",
             f"cap {app.capture_fps:5.1f}fps",
             f"tx {brain.send_fps:4.1f}fps",
-            f"rtt {brain.last_latency_ms:6.0f}ms" if brain.last_latency_ms else "rtt   ---",
+            # Screen-to-action, not just network round trip.
+            f"react {brain.last_reaction_ms:6.0f}ms" if brain.last_reaction_ms
+            else "react   ---",
             f"skills {brain.dispatcher.calls:4d}",
             pad,
         ]

@@ -24,9 +24,17 @@ def test_video_uplink_respects_the_documented_rate_limit():
 
 
 def test_intents_outlast_the_gap_between_model_commands():
-    """Measured: ~2.2-2.7s to the first tool call of a turn. An intent that
-    expires sooner drops the pad to neutral between decisions."""
-    assert Config().control.default_intent_ttl_s >= 2.7
+    """Measured ~0.6s to first tool call at minimal thinking. The sustain
+    ceiling still has to span a slower turn without the pad going neutral."""
+    assert Config().control.max_intent_ttl_s >= 2.0
+
+
+def test_latency_defaults_favour_reaction_time():
+    """The measured 4.8x difference between these settings and the previous
+    defaults is the difference between playable and not."""
+    cfg = Config()
+    assert cfg.model.thinking_level == "minimal"
+    assert cfg.model.media_resolution == "low"
 
 
 def test_control_loop_outpaces_a_120hz_game():

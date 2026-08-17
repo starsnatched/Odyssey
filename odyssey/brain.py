@@ -19,11 +19,18 @@ intent bus and returns in microseconds, so the pause is unmeasurable. Meanwhile
 frames keep uploading throughout, and the controller keeps executing the last
 intent, neither of them gated on the model's turn.
 
-Measured against `gemini-robotics-er-2-streaming-preview` at thinking level
-LOW: ~2.2-2.7 s from turn trigger to first tool call, then ~0.7-0.8 s between
-subsequent calls within the same turn. Those numbers set the intent TTLs in
-`config.py` — an intent has to outlive the gap to the next command or the pad
-falls to neutral between decisions.
+Latency is the whole game here. Measured against
+`gemini-robotics-er-2-streaming-preview`, time from turn trigger to first tool
+call varies almost fivefold with two settings:
+
+    thinking=minimal, media_resolution=low ....  620 ms
+    thinking=low,     media_resolution=low .... 1450 ms
+    thinking=low,     media_resolution=medium . 2990 ms
+
+Hence the defaults in `config.py`. The other lever is *when* a frame is sent:
+video is capped at 1 fps, so on a fixed cadence a turn could open against an
+image a full second old. The pacer therefore pulls a fresh frame immediately
+before opening each turn, which is worth up to a second of staleness on its own.
 """
 
 from __future__ import annotations
@@ -83,13 +90,14 @@ HOW TO ACT
   accelerating. Call `release` to end a hold early.
 
 TIMING — this matters more than anything else here
-- Roughly 0.7 seconds of real game time passes between one skill call and your
-  next. The game does not pause while you think.
-- So give durations of AT LEAST 800-1500 ms. A 200 ms action leaves your
+- Roughly half a second of real game time passes between one skill call and
+  your next. The game does not pause while you think.
+- So give durations of AT LEAST 600-1200 ms. A 200 ms action leaves your
   character standing still until your next call arrives.
-- Every call spends that 0.7 s whether or not it does anything. `note` costs
-  exactly as much game time as `move`. Use it only when a plan genuinely needs
-  recording — never twice in a row, and never just to describe what you see.
+- Every call spends that half second whether or not it does anything. `note`
+  costs exactly as much game time as `move`. Use it only when a plan genuinely
+  needs recording — never twice in a row, and never just to describe what you
+  see.
 - Lead your target. By the time an action takes effect the scene has moved on,
   so aim where things are going, not where they were.
 
@@ -164,6 +172,13 @@ class Brain:
         self._send_times: list[float] = []
         # Distinguishes "this turn ended" from "this session ended".
         self._session_over = False
+        # Lets the pacer pull a fresh frame just before opening a turn.
+        self._want_frame = asyncio.Event()
+        self._frame_sent = asyncio.Event()
+        self._last_frame_captured_at: float = 0.0
+        # End-to-end: screen pixels existed -> controller acted on them.
+        self.last_reaction_ms: float = 0.0
+        self.best_reaction_ms: float = 0.0
 
     # -- setup -------------------------------------------------------------
 
@@ -313,37 +328,50 @@ class Brain:
     # -- uplink ------------------------------------------------------------
 
     async def _uplink(self, session) -> None:
-        """Stream frames continuously. Never waits on the model."""
+        """Stream frames continuously. Never waits on the model.
+
+        The API caps video at 1 fps, so *which* second a frame occupies is the
+        only latency lever available. Left on a fixed cadence, a turn could be
+        triggered up to a full second after the last frame went out, and the
+        model would reason about a screen that old. So the pacer can ask for a
+        frame immediately before it opens a turn, and this loop honours that
+        the moment the rate limit allows — otherwise it just keeps the stream
+        ticking over on its own schedule.
+        """
         vcfg = self.cfg.vision
-        period = 1.0 / max(vcfg.send_fps, 0.1)
+        min_interval = 1.0 / max(vcfg.send_fps, 0.1)
+        last_sent = -1e9
         last_seq = -1
-        next_at = time.perf_counter()
 
         while not self._stop.is_set():
-            next_at += period
-            frame = self.latest.get()
-            if frame is not None and frame.seq != last_seq:
-                last_seq = frame.seq
-                encoded = await asyncio.to_thread(
-                    encode_frame, frame, vcfg.max_edge, vcfg.jpeg_quality
-                )
-                if encoded is not None:
-                    await session.send_realtime_input(
-                        video=types.Blob(
-                            data=encoded.data, mime_type=encoded.mime_type
-                        )
+            now = time.perf_counter()
+            if now - last_sent >= min_interval:
+                requested = self._want_frame.is_set()
+                frame = self.latest.get()
+                if frame is not None and (requested or frame.seq != last_seq):
+                    last_seq = frame.seq
+                    encoded = await asyncio.to_thread(
+                        encode_frame, frame, vcfg.max_edge, vcfg.jpeg_quality
                     )
-                    self.frames_sent += 1
-                    self.bytes_sent += len(encoded.data)
-                    self._mark_send()
+                    if encoded is not None:
+                        await session.send_realtime_input(
+                            video=types.Blob(
+                                data=encoded.data, mime_type=encoded.mime_type
+                            )
+                        )
+                        self.frames_sent += 1
+                        self.bytes_sent += len(encoded.data)
+                        # Anchor for end-to-end reaction latency: the moment
+                        # the pixels the model is about to act on existed.
+                        self._last_frame_captured_at = frame.captured_at
+                        last_sent = time.perf_counter()
+                        self._mark_send()
+                    self._want_frame.clear()
+                    self._frame_sent.set()
 
-            sleep_for = next_at - time.perf_counter()
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
-            else:
-                # Encoding or the socket fell behind; resync instead of
-                # accumulating a backlog of stale frames.
-                next_at = time.perf_counter()
+            # Fine-grained poll so an on-demand request is served promptly
+            # rather than waiting out a coarse tick.
+            await asyncio.sleep(0.005)
 
     def _mark_send(self) -> None:
         now = time.perf_counter()
@@ -373,6 +401,17 @@ class Brain:
 
             if self._stop.is_set():
                 return
+
+            # Get the freshest possible frame in front of the model before
+            # asking it to decide. Without this the turn could open against an
+            # image up to a full send-interval old.
+            self._frame_sent.clear()
+            self._want_frame.set()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    self._frame_sent.wait(), timeout=1.0 / max(
+                        self.cfg.vision.send_fps, 0.1) + 0.5
+                )
 
             status = _status_line(self._app_state())
             prompt = (
@@ -483,7 +522,16 @@ class Brain:
 
     async def _handle_tool_call(self, session, tool_call) -> None:
         if self._awaiting_first_call:
-            self.last_latency_ms = (time.perf_counter() - self._turn_sent_at) * 1000
+            now = time.perf_counter()
+            self.last_latency_ms = (now - self._turn_sent_at) * 1000
+            if self._last_frame_captured_at:
+                # The number that actually matters: how old the world was when
+                # the agent finally acted on it.
+                self.last_reaction_ms = (now - self._last_frame_captured_at) * 1000
+                self.best_reaction_ms = (
+                    min(self.best_reaction_ms, self.last_reaction_ms)
+                    if self.best_reaction_ms else self.last_reaction_ms
+                )
             self._awaiting_first_call = False
 
         responses = []

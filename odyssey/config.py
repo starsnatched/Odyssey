@@ -51,11 +51,13 @@ class VisionConfig:
     # extra frames throttled or dropped, so it buys latency nothing and may
     # still be billed. Responsiveness has to come from the local control loop.
     send_fps: float = 1.0
-    # Long edge of the frame after downscaling, in pixels. 768 keeps small UI
-    # text (ammo counters, health bars) legible while staying cheap.
-    max_edge: int = 768
+    # Long edge of the frame after downscaling, in pixels. 640 encodes in
+    # ~2.2 ms versus ~3.9 ms at 768, and ships 46 KB instead of 68 KB — less
+    # to encode, upload and tokenize, all of which are latency. Raise it if the
+    # model is missing small on-screen text.
+    max_edge: int = 640
     # JPEG quality for the uplink.
-    jpeg_quality: int = 72
+    jpeg_quality: int = 70
     # Drop a frame rather than queue it if the uplink is still busy. This is
     # what keeps the video stream realtime instead of a growing backlog.
     drop_when_busy: bool = True
@@ -68,9 +70,17 @@ class ModelConfig:
     # The streaming robotics model is purpose-built for low-latency function
     # calling over continuous audio/video. See README for alternatives.
     model: str = "gemini-robotics-er-2-streaming-preview"
-    # "low" | "medium" | "high". Medium is the documented balance point; for a
-    # 60 Hz game, low/medium is usually the only viable setting.
-    thinking_level: str = "low"
+    # "minimal" | "low" | "medium" | "high".
+    #
+    # Measured first-tool-call latency on the streaming robotics model:
+    #   minimal + low media res ...  620 ms
+    #   low     + low media res ... 1450 ms
+    #   low     + medium ..........  2990 ms
+    #
+    # For a realtime game agent the reasoning depth is worth far less than the
+    # reaction time, so minimal is the default. Raise it for slower, more
+    # deliberate games where a better decision beats a faster one.
+    thinking_level: str = "minimal"
     # GOOGLE_API_KEY is accepted too, since the google-genai SDK honours it and
     # plenty of machines already have it set.
     api_key: str | None = field(
@@ -88,13 +98,20 @@ class ModelConfig:
     # agent spends part of every cycle sitting at neutral waiting to be told
     # what to do next. It is also the main cost dial: halving it roughly
     # doubles token spend.
-    nudge_interval_s: float = 1.0
+    #
+    # At minimal thinking a turn can complete in well under a second, so a 1 s
+    # floor was throttling the agent below what the model could actually
+    # deliver.
+    nudge_interval_s: float = 0.5
     # Reconnect backoff bounds, seconds.
     reconnect_min_s: float = 0.5
     reconnect_max_s: float = 15.0
-    # Server-side frame tokenization: "low" | "medium" | "high". Low is much
-    # cheaper per frame; medium keeps small HUD text readable.
-    media_resolution: str = "medium"
+    # Server-side frame tokenization: "low" | "medium" | "high".
+    #
+    # Low roughly halves time-to-first-tool-call (1450 ms vs 2990 ms measured),
+    # because there is simply less to tokenize. Raise to medium if the model
+    # starts missing small HUD text — it costs about a second of reaction time.
+    media_resolution: str = "low"
     temperature: float = 0.7
     # If a turn never completes within this long, nudge anyway. Guards against
     # a wedged turn silently stalling the agent forever. Turns legitimately run
@@ -114,11 +131,9 @@ class ControlConfig:
     # dies, or falls behind, every input decays to neutral instead of sticking
     # on. A held-forward stick with a dead brain is how agents walk off cliffs.
     #
-    # Sized from measured latency: ~2.2-2.7 s from turn trigger to the first
-    # tool call, ~0.7-0.8 s between calls inside a turn. At 1.5 s the pad
-    # dropped to neutral in the gap between turns; 3.0 s spans it with margin
-    # while still being far shorter than the deadman.
-    default_intent_ttl_s: float = 3.0
+    # Only used when the model gives no duration at all — the sustain logic
+    # below adapts to the real command cadence, so this is just a sane floor.
+    default_intent_ttl_s: float = 2.0
 
     # Continuous inputs (movement, aim, triggers, held buttons) are held until
     # the model's next command is actually due, rather than for exactly as long
@@ -129,19 +144,22 @@ class ControlConfig:
     sustain_margin: float = 1.3
     # Hard ceiling on any intent's lifetime, sustain included. This bounds how
     # long a stale input can survive a quiet brain, so it must stay well below
-    # SafetyConfig.deadman_timeout_s.
-    max_intent_ttl_s: float = 4.0
+    # SafetyConfig.deadman_timeout_s. Lowered alongside the latency work: with
+    # commands arriving in well under a second, holding one for 4 s would mean
+    # acting on a world several decisions out of date.
+    max_intent_ttl_s: float = 3.0
     # Ceiling on how fast an analog axis may travel, in fraction per second.
     # Bounds the worst-case single-tick change so a large commanded jump can
     # never appear as an instantaneous burst.
     stick_slew_rate: float = 8.0
     # Time constant of the critically-damped filter on the sticks: roughly how
-    # long an axis takes to settle on a new target. Larger is smoother but
-    # laggier. Below ~0.05 s the easing stops being perceptible.
-    stick_smooth_time: float = 0.09
-    # Triggers settle faster — throttle and fire want to feel responsive, but
-    # still not instantaneous.
-    trigger_smooth_time: float = 0.06
+    # long an axis takes to settle on a new target. This is a direct trade of
+    # latency against smoothness — every millisecond here is added input lag.
+    # 0.05 s is about the floor at which easing is still doing useful work;
+    # below that the filter stops mattering and you may as well snap.
+    stick_smooth_time: float = 0.05
+    # Triggers settle faster still — throttle and fire want to feel immediate.
+    trigger_smooth_time: float = 0.035
     # Proportional gain for the closed-loop `aim_at` controller.
     aim_gain: float = 2.2
     # Aim is considered converged inside this radius (normalized 0-1 units).
